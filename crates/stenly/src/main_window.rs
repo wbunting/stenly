@@ -2542,7 +2542,7 @@ impl MainWindow {
                         .items_center()
                         .gap(px(6.))
                         .when(expired && google_available, |d| d.child(ui::button(("google-again", i), "Sign In Again", Btn::Accent).on_click(move |_, _, cx| ctrl_in.update(cx, |c, cx| c.sign_in_google(cx)))))
-                        .child(ui::more_button(("google-more", i), vec![ui::MenuEntry::item("Sign Out")], move |_, _, cx| {
+                        .child(ui::more_button(SharedString::from(format!("google-more-{email}")), vec![ui::MenuEntry::item("Sign Out")], move |_, _, cx| {
                             let e = out_email.clone();
                             ctrl_out.update(cx, |c, cx| c.sign_out_google(&e, cx))
                         })),

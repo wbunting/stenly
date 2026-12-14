@@ -10,7 +10,7 @@ use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Task};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use stenly_core::audio::{AudioChunk, Resampler, WavSink, rms_db};
+use stenly_core::audio::{AudioChunk, Resampler, rms_db};
 use stenly_core::config::{Config, ShortcutMode, StreamMode};
 use stenly_core::dictation::{self, Dictation, KeyAction, ShortcutState};
 use stenly_core::platform::{AudioBackend, CaptureStream, Hotkey, HotkeyEvent, Hotkeys, TextInjector};
@@ -625,22 +625,13 @@ impl DictationController {
             // History (with audio, for re-transcribing).
             let at = chrono::Local::now();
             let limit = cfg.dictation.history_limit;
-            let audio_path = (limit > 0).then(|| dictation::audio_path(at));
-            let entry = Dictation { at, duration: secs, text, enhanced, app, audio: audio_path.clone() };
+            let entry = Dictation { at, duration: secs, text, enhanced, app, audio: None };
             // Retain an additional lease through detached durable history/WAV
             // persistence, including paste-error paths.
             let persistence = stenly_core::update::Activity::begin();
             cx.background_spawn(async move {
                 let _persistence = persistence;
-                if let Some(p) = &audio_path {
-                    if dictation::ensure_audio_dir().is_ok() {
-                        if let Ok(mut w) = WavSink::create(p) {
-                            let _ = w.write(&audio);
-                            let _ = w.finish();
-                        }
-                    }
-                }
-                if let Err(e) = dictation::record(&entry, limit) {
+                if let Err(e) = dictation::record_with_audio(entry, &audio, limit) {
                     tracing::warn!(error = %format!("{e:#}"), "couldn't save dictation history");
                 }
             })

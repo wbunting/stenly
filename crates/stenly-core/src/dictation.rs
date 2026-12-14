@@ -377,15 +377,9 @@ pub fn clear() -> Result<()> {
     History::lock(history_file())?.trim(0)
 }
 
-/// Where a new dictation's audio goes.
-pub fn audio_path(at: DateTime<Local>) -> PathBuf {
-    dir().join("audio").join(format!("{}.wav", at.format("%Y%m%d-%H%M%S-%3f")))
-}
-
-pub fn ensure_audio_dir() -> Result<PathBuf> {
-    let d = dir().join("audio");
-    std::fs::create_dir_all(&d)?;
-    Ok(d)
+/// Save a fresh recording. Only retain the new WAV if history commits.
+pub fn record_with_audio(entry: Dictation, samples: &[f32], limit: usize) -> Result<()> {
+    history_store::record_with_audio(history_file(), entry, samples, limit)
 }
 
 /// Bytes used by saved dictation audio.

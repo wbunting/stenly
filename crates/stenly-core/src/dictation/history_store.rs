@@ -9,6 +9,41 @@ use std::{
     path::PathBuf,
 };
 
+fn new_audio(dir: &std::path::Path, samples: &[f32]) -> Result<tempfile::TempPath> {
+    fs::create_dir_all(dir)?;
+    let (file, path) = tempfile::Builder::new()
+        .prefix("dictation-")
+        .suffix(".wav")
+        .tempfile_in(dir)?
+        .into_parts();
+    let mut sink = crate::audio::WavSink::from_file(file)?;
+    sink.write(samples)?;
+    sink.finish()?;
+    Ok(path)
+}
+
+pub(super) fn record_with_audio(
+    path: PathBuf,
+    mut entry: Dictation,
+    samples: &[f32],
+    limit: usize,
+) -> Result<()> {
+    if limit == 0 {
+        return Ok(());
+    }
+    // Keep the uniquely created path guarded through every fallible step,
+    // including lock acquisition, parsing, and the final history rename.
+    let audio = new_audio(&path.with_file_name("audio"), samples)
+        .inspect_err(|_| tracing::warn!("couldn't save dictation audio; saving text only"))
+        .ok();
+    entry.audio = audio.as_ref().map(|p| p.to_path_buf());
+    History::lock(path)?.append(&entry, limit)?;
+    if let Some(mut audio) = audio {
+        audio.disable_cleanup(true);
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum DeleteOutcome {
     Complete,
@@ -112,6 +147,25 @@ mod tests {
             audio: None,
             app: None,
         }
+    }
+
+    #[test]
+    fn failed_append_only_removes_the_uncommitted_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.jsonl");
+        let save = |row| record_with_audio(file.clone(), row, &[0.; 160], 1);
+        save(entry(1)).unwrap();
+        let previous = History::lock(file.clone()).unwrap().entries[0]
+            .audio
+            .clone()
+            .unwrap();
+        let original = fs::read(&previous).unwrap();
+        let malformed = [fs::read(&file).unwrap(), b"broken\n".to_vec()].concat();
+        fs::write(&file, &malformed).unwrap();
+        assert!(save(entry(2)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), malformed);
+        assert_eq!(fs::read(&previous).unwrap(), original);
+        assert_eq!(fs::read_dir(previous.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]

@@ -386,7 +386,7 @@ impl MainWindow {
                         entries.push(ui::MenuEntry::item("Remove from List"));
                         acts.push(2);
                         let (ctrl, prio) = (c1, p1);
-                        ui::more_button(("mic-more", i), entries, move |k, _, cx| {
+                        ui::more_button(SharedString::from(format!("mic-more-{i}-{id}")), entries, move |k, _, cx| {
                             let mut v = prio.clone();
                             match acts[k] {
                                 -1 => v.swap(i, i - 1),
@@ -633,8 +633,11 @@ impl MainWindow {
                                 let Some(dict) = crate::dictation_entity() else { return };
                                 let this = this.clone();
                                 dict.update(cx, |d, cx| {
-                                    d.retranscribe(entry.clone(), cx, move |_, cx| {
-                                        let _ = this.update(cx, MainWindow::refresh_history);
+                                    d.retranscribe(entry.clone(), cx, move |result, cx| {
+                                        let _ = this.update(cx, |w, cx| match result {
+                                            Some(_) => w.refresh_history(cx),
+                                            None => w.flash_error("Couldn't transcribe this dictation again", cx),
+                                        });
                                     })
                                 });
                             }
