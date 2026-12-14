@@ -30,6 +30,9 @@ pub(crate) fn have(cmd: &str) -> bool {
 /// a key sender for this session type. Empty when everything is there.
 pub(crate) fn missing_tools() -> Vec<&'static str> {
     let mut out = vec![];
+    if !have("timeout") {
+        out.push("coreutils");
+    }
     if wayland() {
         if !have("wl-copy") {
             out.push("wl-clipboard");
@@ -48,8 +51,16 @@ pub(crate) fn missing_tools() -> Vec<&'static str> {
     out
 }
 
+// Limit both the pipe transfer and helper startup. Clipboard owners fork;
+// timeout exits with the parent, leaving a successful selection available.
+fn clipboard_command(cmd: &str) -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["-s", "KILL", "1", cmd]);
+    command
+}
+
 fn pipe_into(cmd: &str, args: &[&str], input: &str) -> Result<()> {
-    let mut c = Command::new(cmd)
+    let mut c = clipboard_command(cmd)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -66,17 +77,17 @@ fn pipe_into(cmd: &str, args: &[&str], input: &str) -> Result<()> {
 
 fn read_clipboard() -> Option<String> {
     let out = if wayland() && have("wl-paste") {
-        Command::new("wl-paste")
+        clipboard_command("wl-paste")
             .args(["--no-newline", "--type", "text"])
             .output()
             .ok()?
     } else if have("xclip") {
-        Command::new("xclip")
+        clipboard_command("xclip")
             .args(["-selection", "clipboard", "-o"])
             .output()
             .ok()?
     } else if have("xsel") {
-        Command::new("xsel")
+        clipboard_command("xsel")
             .args(["--clipboard", "--output"])
             .output()
             .ok()?
@@ -116,7 +127,7 @@ fn sway_app(node: &Value) -> Option<&str> {
 
 fn focused_app() -> Option<String> {
     let output = |cmd: &str, args: &[&str]| {
-        let out = Command::new(cmd).args(args).output().ok()?;
+        let out = clipboard_command(cmd).args(args).output().ok()?;
         out.status.success().then_some(out.stdout)
     };
     if !wayland() {
@@ -215,52 +226,38 @@ fn check_test_focus(app: &str) -> Result<()> {
 }
 
 // A concurrent wl-paste snapshot could acknowledge our own pending paste.
-// Reject rather than queue a retry that may target a different window later.
-static PASTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Reject overlapping pastes, but wait out an already-running restore instead
+// of losing a new dictation. Restores never queue behind a live paste.
+#[derive(Default)]
+struct PasteGate {
+    active: std::sync::Mutex<()>,
+    clipboard: std::sync::Mutex<()>,
+}
+
+impl PasteGate {
+    fn paste(&self, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _active = self
+            .active
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Paste already in progress"))?;
+        let _clipboard = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        run()
+    }
+
+    fn restore(&self, run: impl FnOnce()) {
+        if let Ok(_guard) = self.clipboard.try_lock() {
+            run();
+        }
+    }
+}
+
+static GATE: std::sync::LazyLock<PasteGate> = std::sync::LazyLock::new(PasteGate::default);
 
 pub struct LinuxInjector;
 
 impl TextInjector for LinuxInjector {
     fn paste(&self, text: &str, restore_after: Option<Duration>) -> Result<()> {
-        let _guard = PASTE
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("Paste already in progress"))?;
-        let previous = restore_after.and_then(|_| read_clipboard());
-        let selection = if wayland() {
-            Selection::offer(text)?
-        } else {
-            None
-        };
-        if selection.is_none() {
-            write_clipboard(text).context("Couldn't copy dictation")?;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-        let app = focused_app().unwrap_or_default();
-        check_test_focus(&app)?;
-        if let Some(selection) = &selection {
-            selection.arm()?;
-        }
-        send_keys(paste_keys(&app)).context("Copied — paste manually")?;
-        if let Some(selection) = &selection {
-            selection.wait_for_read(Duration::from_millis(700))?;
-        }
-        if let (Some(d), Some(prev)) = (restore_after, previous) {
-            let pasted = text.to_owned();
-            std::thread::spawn(move || {
-                std::thread::sleep(d);
-                let Ok(_guard) = PASTE.try_lock() else { return };
-                // Prefer ownership over text equality: even copying the same
-                // words again should cancel a pending restore.
-                let unchanged = match selection {
-                    Some(owner) => owner.still_owned(),
-                    None => read_clipboard().as_deref() == Some(&pasted),
-                };
-                if unchanged {
-                    let _ = write_clipboard(&prev);
-                }
-            });
-        }
-        Ok(())
+        GATE.paste(|| paste_at_cursor(text, restore_after))
     }
 
     fn press_return(&self) -> Result<()> {
@@ -277,6 +274,46 @@ impl TextInjector for LinuxInjector {
     fn copy(&self, text: &str) -> Result<()> {
         write_clipboard(text)
     }
+}
+
+fn paste_at_cursor(text: &str, restore_after: Option<Duration>) -> Result<()> {
+    let previous = restore_after.and_then(|_| read_clipboard());
+    let selection = if wayland() {
+        Selection::offer(text)?
+    } else {
+        None
+    };
+    if selection.is_none() {
+        write_clipboard(text).context("Couldn't copy dictation")?;
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    let app = focused_app().unwrap_or_default();
+    check_test_focus(&app)?;
+    if let Some(selection) = &selection {
+        selection.arm()?;
+    }
+    send_keys(paste_keys(&app)).context("Copied — paste manually")?;
+    if let Some(selection) = &selection {
+        selection.wait_for_read(Duration::from_millis(700))?;
+    }
+    if let (Some(d), Some(prev)) = (restore_after, previous) {
+        let pasted = text.to_owned();
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            GATE.restore(|| {
+                // Prefer ownership over text equality: even copying the same
+                // words again should cancel a pending restore.
+                let unchanged = match selection {
+                    Some(owner) => owner.still_owned(),
+                    None => read_clipboard().as_deref() == Some(&pasted),
+                };
+                if unchanged {
+                    let _ = write_clipboard(&prev);
+                }
+            });
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,11 +341,47 @@ mod tests {
 
     #[test]
     fn retry_is_rejected_before_it_can_read_the_pending_selection() {
-        let _pending = PASTE.lock().unwrap();
-        let error = LinuxInjector
-            .paste("previous", Some(Duration::ZERO))
-            .unwrap_err();
-        assert_eq!(error.to_string(), "Paste already in progress");
+        let gate = PasteGate::default();
+        gate.paste(|| {
+            let error = gate
+                .paste(|| panic!("retry took a clipboard snapshot"))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Paste already in progress");
+            gate.restore(|| panic!("restore overtook a live paste"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn new_dictation_waits_for_started_restore() {
+        let gate = PasteGate::default();
+        std::thread::scope(|scope| {
+            let (ready, started) = std::sync::mpsc::channel();
+            let (finish, paused) = std::sync::mpsc::channel();
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.restore(|| {
+                    ready.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(2)).unwrap();
+                })
+            });
+            started.recv().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let paste = scope.spawn(move || {
+                gate.paste(|| {
+                    tx.send(()).unwrap();
+                    Ok(())
+                })
+            });
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            finish.send(()).unwrap();
+            paste.join().unwrap().unwrap();
+            rx.recv().unwrap();
+        });
     }
 
     #[test]

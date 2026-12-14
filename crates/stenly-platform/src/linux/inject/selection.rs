@@ -2,12 +2,14 @@
 //! key stroke alone can't trigger Return or discard an unread dictation.
 
 use anyhow::{Result, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop, event_created_child};
@@ -67,11 +69,11 @@ impl Selection {
             // must still be able to paste manually. A new copy cancels the source.
             std::thread::Builder::new()
                 .name("dictation-clipboard".into())
-                .spawn(
-                    move || {
-                        while !state.cancelled && queue.blocking_dispatch(&mut state).is_ok() {}
-                    },
-                )?;
+                .spawn(move || {
+                    if let Err(e) = state.serve(&mut queue) {
+                        tracing::debug!(error = %e, "clipboard dispatch stopped");
+                    }
+                })?;
             Ok(selection)
         })
     }
@@ -83,6 +85,7 @@ impl Selection {
             text: text.into(),
             armed: armed.clone(),
             tx,
+            transfers: Vec::new(),
             cancelled: false,
         };
         (Self { armed, read }, state)
@@ -116,18 +119,91 @@ struct Clipboard {
     text: String,
     armed: Arc<AtomicBool>,
     tx: SyncSender<()>,
+    transfers: Vec<Transfer>,
     cancelled: bool,
 }
 
+struct Transfer {
+    pipe: File,
+    offset: usize,
+    armed: bool,
+    deadline: Instant,
+}
+
 impl Clipboard {
-    fn send(&self, mut destination: impl Write) {
-        let armed = self.armed.load(Ordering::Acquire);
-        if destination.write_all(self.text.as_bytes()).is_ok()
-            && armed
-            && self.armed.swap(false, Ordering::AcqRel)
-        {
-            let _ = self.tx.try_send(());
+    // A clipboard reader may never drain its pipe. Poll pending writes
+    // alongside the display so cancellation and other readers still work.
+    fn serve(&mut self, queue: &mut wayland_client::EventQueue<Self>) -> Result<()> {
+        loop {
+            queue.dispatch_pending(self)?;
+            if self.cancelled {
+                return Ok(());
+            }
+            self.flush_transfers();
+            queue.flush()?;
+            let Some(guard) = queue.prepare_read() else {
+                continue;
+            };
+            let mut fds = vec![PollFd::from_borrowed_fd(
+                guard.connection_fd(),
+                PollFlags::IN,
+            )];
+            fds.extend(
+                self.transfers
+                    .iter()
+                    .map(|t| PollFd::new(&t.pipe, PollFlags::OUT)),
+            );
+            let timeout = self.transfers.first().map(|t| {
+                Timespec::try_from(t.deadline.saturating_duration_since(Instant::now())).unwrap()
+            });
+            match poll(&mut fds, timeout.as_ref()) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => {
+                    result?;
+                }
+            }
+            if !fds[0].revents().is_empty() {
+                guard.read()?;
+            }
         }
+    }
+
+    fn send(&mut self, pipe: File) {
+        if self.transfers.len() >= 16
+            || fcntl_getfl(&pipe)
+                .and_then(|flags| fcntl_setfl(&pipe, flags | OFlags::NONBLOCK))
+                .is_err()
+        {
+            return;
+        }
+        self.transfers.push(Transfer {
+            pipe,
+            offset: 0,
+            armed: self.armed.load(Ordering::Acquire),
+            deadline: Instant::now() + Duration::from_secs(2),
+        });
+    }
+
+    fn flush_transfers(&mut self) {
+        let bytes = self.text.as_bytes();
+        self.transfers.retain_mut(|t| {
+            while t.offset < bytes.len() {
+                if Instant::now() >= t.deadline {
+                    return false;
+                }
+                match t.pipe.write(&bytes[t.offset..]) {
+                    Ok(0) => return false,
+                    Ok(n) => t.offset += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            if t.armed && self.armed.swap(false, Ordering::AcqRel) {
+                let _ = self.tx.try_send(());
+            }
+            false
+        });
     }
 }
 
@@ -187,25 +263,47 @@ mod tests {
 
     #[test]
     fn eager_reads_and_failed_transfers_do_not_confirm_paste() {
-        let (selection, source) = Selection::new("synthetic");
-        source.send(std::io::sink()); // clipboard manager before the shortcut
+        let (selection, mut source) = Selection::new("synthetic");
+        source.send(File::create("/dev/null").unwrap()); // before arming
         selection.arm().unwrap();
-        source.send(&mut [0u8; 2][..]); // short write
+        source.send(File::create("/dev/full").unwrap()); // failed write
+        source.flush_transfers();
         let err = selection.wait_for_read(Duration::ZERO).unwrap_err();
         assert!(err.to_string().contains("paste manually"));
-        let mut manual = Vec::new();
-        source.send(&mut manual);
-        assert_eq!(manual, b"synthetic");
+        let (read, write) = std::io::pipe().unwrap();
+        source.send(File::from(std::os::fd::OwnedFd::from(write)));
+        source.flush_transfers();
+        assert_eq!(std::io::read_to_string(read).unwrap(), "synthetic");
     }
 
     #[test]
     fn restore_only_while_our_source_owns_the_clipboard() {
-        let (selection, source) = Selection::new("synthetic");
+        let (selection, mut source) = Selection::new("synthetic");
         selection.arm().unwrap();
-        source.send(std::io::sink());
+        source.send(File::create("/dev/null").unwrap());
+        source.flush_transfers();
         selection.wait_for_read(Duration::ZERO).unwrap();
-        source.send(std::io::sink()); // another reader, no second receipt
+        source.send(File::create("/dev/null").unwrap()); // another reader, no second receipt
+        source.flush_transfers();
         assert!(selection.still_owned());
+        drop(source);
+        assert!(!selection.still_owned());
+    }
+
+    #[test]
+    fn stalled_reader_does_not_block_another_transfer_or_ownership_loss() {
+        let (_reader, writer) = rustix::pipe::pipe().unwrap();
+        let capacity = rustix::pipe::fcntl_getpipe_size(&writer).unwrap();
+        let (selection, mut source) = Selection::new(&"x".repeat(capacity + 1));
+        selection.arm().unwrap();
+        source.send(writer.into());
+        source.flush_transfers();
+        assert_eq!(source.transfers.len(), 1);
+        assert!(selection.wait_for_read(Duration::ZERO).is_err());
+        source.send(File::create("/dev/null").unwrap());
+        source.flush_transfers();
+        selection.wait_for_read(Duration::ZERO).unwrap();
+        assert_eq!(source.transfers.len(), 1);
         drop(source);
         assert!(!selection.still_owned());
     }

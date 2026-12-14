@@ -12,7 +12,7 @@ This separates implemented code from runtime evidence. A successful build or a p
 
 ## Dictation paste on Linux
 
-Stenly sends **Ctrl+Shift+V** to recognized terminals such as Keel and **Ctrl+V** elsewhere. It looks up the focused app at paste time using Hyprland, Sway or X11 tools. Unknown apps keep the standard Ctrl+V shortcut.
+Stenly sends **Ctrl+Shift+V** to recognized terminals such as Keel and **Ctrl+V** elsewhere. It looks up the focused app at paste time using Hyprland, Sway or X11 tools. Unknown apps keep the standard Ctrl+V shortcut. Stenly uses `timeout` (coreutils) to bound clipboard and focus helper calls.
 
 On Wayland compositors with wlr data control (including Hyprland and Sway), Stenly waits for a clipboard read after sending the shortcut. If it sees none, it skips automatic Return and clipboard restoration. When you see **Copied — paste manually**, use the app's paste shortcut. A clipboard read isn't proof of insertion: a clipboard manager may read the text, or an app may reject it after reading. Other desktops use the key sender's exit status. If you always want the dictation available for manual paste, turn off **Restore clipboard** in Dictation settings.
 
