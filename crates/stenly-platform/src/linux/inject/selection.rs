@@ -24,7 +24,24 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    pub(super) fn offer(text: &str) -> Result<Self> {
+    /// Only preparation may fall back to a helper. Once set_selection has
+    /// been sent, any failure must leave the current clipboard alone.
+    pub(super) fn offer(text: &str) -> Result<Option<Self>> {
+        Self::publish(Self::prepare(text))
+    }
+
+    fn publish(prepared: Result<impl FnOnce() -> Result<Self>>) -> Result<Option<Self>> {
+        let publish = match prepared {
+            Ok(publish) => publish,
+            Err(e) => {
+                tracing::debug!(error = %e, "using clipboard tool without paste confirmation");
+                return Ok(None);
+            }
+        };
+        publish().map(Some)
+    }
+
+    fn prepare(text: &str) -> Result<impl FnOnce() -> Result<Self>> {
         let conn = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<Clipboard>(&conn)?;
         let qh = queue.handle();
@@ -42,19 +59,21 @@ impl Selection {
             source.offer(mime.into());
         }
         let (selection, mut state) = Self::new(text);
-        device.set_selection(Some(&source));
-        queue.roundtrip(&mut state)?;
-        ensure!(!state.cancelled, "clipboard unavailable");
-        // Continue serving even on timeout or a failed key sender: the user
-        // must still be able to paste manually. A new copy cancels the source.
-        std::thread::Builder::new()
-            .name("dictation-clipboard".into())
-            .spawn(
-                move || {
-                    while !state.cancelled && queue.blocking_dispatch(&mut state).is_ok() {}
-                },
-            )?;
-        Ok(selection)
+        Ok(move || {
+            device.set_selection(Some(&source));
+            queue.roundtrip(&mut state)?;
+            ensure!(!state.cancelled, "Clipboard changed before paste");
+            // Continue serving even on timeout or a failed key sender: the user
+            // must still be able to paste manually. A new copy cancels the source.
+            std::thread::Builder::new()
+                .name("dictation-clipboard".into())
+                .spawn(
+                    move || {
+                        while !state.cancelled && queue.blocking_dispatch(&mut state).is_ok() {}
+                    },
+                )?;
+            Ok(selection)
+        })
     }
 
     fn new(text: &str) -> (Self, Clipboard) {
@@ -189,6 +208,18 @@ mod tests {
         assert!(selection.still_owned());
         drop(source);
         assert!(!selection.still_owned());
+    }
+
+    #[test]
+    fn helper_is_only_allowed_before_publishing() {
+        let unsupported: Result<fn() -> Result<Selection>> =
+            Err(anyhow::anyhow!("no data control"));
+        assert!(Selection::publish(unsupported).unwrap().is_none());
+        let cancelled = Selection::publish(Ok(|| anyhow::bail!("cancelled during roundtrip")));
+        assert!(
+            cancelled.is_err(),
+            "must not overwrite the newer copy with wl-copy"
+        );
     }
 
     #[test]

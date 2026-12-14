@@ -214,17 +214,20 @@ fn check_test_focus(app: &str) -> Result<()> {
     Ok(())
 }
 
+// A concurrent wl-paste snapshot could acknowledge our own pending paste.
+// Reject rather than queue a retry that may target a different window later.
+static PASTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct LinuxInjector;
 
 impl TextInjector for LinuxInjector {
     fn paste(&self, text: &str, restore_after: Option<Duration>) -> Result<()> {
+        let _guard = PASTE
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Paste already in progress"))?;
         let previous = restore_after.and_then(|_| read_clipboard());
         let selection = if wayland() {
-            Selection::offer(text)
-                .inspect_err(|e| {
-                    tracing::debug!(error = %e, "using clipboard tool without paste confirmation")
-                })
-                .ok()
+            Selection::offer(text)?
         } else {
             None
         };
@@ -245,6 +248,7 @@ impl TextInjector for LinuxInjector {
             let pasted = text.to_owned();
             std::thread::spawn(move || {
                 std::thread::sleep(d);
+                let Ok(_guard) = PASTE.try_lock() else { return };
                 // Prefer ownership over text equality: even copying the same
                 // words again should cancel a pending restore.
                 let unchanged = match selection {
@@ -296,6 +300,15 @@ mod tests {
         }]});
         assert_eq!(sway_app(&tree), Some("dev.keel.Terminal"));
         assert_eq!(sway_app(&Value::Null), None);
+    }
+
+    #[test]
+    fn retry_is_rejected_before_it_can_read_the_pending_selection() {
+        let _pending = PASTE.lock().unwrap();
+        let error = LinuxInjector
+            .paste("previous", Some(Duration::ZERO))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Paste already in progress");
     }
 
     #[test]
