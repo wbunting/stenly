@@ -6361,6 +6361,8 @@ dependencies = [
  "serde_json",
  "stenly-core",
  "tracing",
+ "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

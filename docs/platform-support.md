@@ -10,6 +10,12 @@ This separates implemented code from runtime evidence. A successful build or a p
 | Linux | PipeWire/PulseAudio capture, desktop and dictation backends | No release yet (coming soon); build from source. Not a claim of all-distro support. Compositor, global-shortcut permissions and audio routing vary. No meeting-app Accessibility speaker-name backend (`meeting_ax: None`). Test actual hardware/session before relying on it. |
 | Windows | Fallback code paths | No supported system-audio meeting recording release. Do not advertise Windows support. |
 
+## Dictation paste on Linux
+
+Stenly sends **Ctrl+Shift+V** to recognized terminals such as Keel and **Ctrl+V** elsewhere. It looks up the focused app at paste time using Hyprland, Sway or X11 tools. Unknown apps keep the standard Ctrl+V shortcut.
+
+On Wayland compositors with wlr data control (including Hyprland and Sway), Stenly waits for a clipboard read after sending the shortcut. If it sees none, it skips automatic Return and clipboard restoration. When you see **Copied — paste manually**, use the app's paste shortcut. A clipboard read isn't proof of insertion: a clipboard manager may read the text, or an app may reject it after reading. Other desktops use the key sender's exit status. If you always want the dictation available for manual paste, turn off **Restore clipboard** in Dictation settings.
+
 ## Speaker identity
 
 The source of record is `crates/stenly-core/src/speakers/drivers/mod.rs`. Its historical verification means an observation from a live call, **not a new test of the current release**.

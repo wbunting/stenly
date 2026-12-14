@@ -658,7 +658,8 @@ impl DictationController {
                     cx.emit(DictationEvent::Changed);
                     cx.notify();
                 }
-                Err(e) => this.notice(format!("{e:#}. The text is on your clipboard."), cx),
+                // Only the injector knows whether a failed paste left text to recover.
+                Err(e) => this.notice(format!("{e:#}"), cx),
             });
         });
         self.work.retain(|t| !t.is_ready());
