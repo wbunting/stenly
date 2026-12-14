@@ -2,7 +2,7 @@
 //! (marked transient so clipboard managers skip it), post ⌘V, then put the
 //! user's previous clipboard back — every type of every item — after a delay.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSWorkspace};
 use objc2_foundation::{NSArray, NSData, NSString};
@@ -156,7 +156,7 @@ impl TextInjector for MacInjector {
         if !crate::macos::shell::ax_trusted() {
             // Still useful: leave the text on the clipboard for a manual ⌘V.
             set_text(&NSPasteboard::generalPasteboard(), text, false);
-            bail!("Stenly needs Accessibility permission to type into other apps");
+            bail!("Stenly needs Accessibility permission to type into other apps. The text is on your clipboard.");
         }
         let text = text.to_string();
         let snap = on_main(move || {
@@ -168,7 +168,7 @@ impl TextInjector for MacInjector {
         // Give the pasteboard a moment to settle before the target app reads it.
         std::thread::sleep(Duration::from_millis(40));
         wait_for_modifiers_released();
-        key_stroke(KEY_V, true)?;
+        key_stroke(KEY_V, true).context("Dictation copied. Couldn't send paste shortcut")?;
         if let (Some(delay), Some(snap)) = (restore_after, snap) {
             std::thread::spawn(move || {
                 std::thread::sleep(delay);
