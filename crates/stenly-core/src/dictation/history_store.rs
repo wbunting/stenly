@@ -64,7 +64,7 @@ pub(super) struct History {
     _lock: File,
     path: PathBuf,
     /// Oldest first, as stored on disk.
-    pub(super) entries: Vec<Dictation>,
+    entries: Vec<Dictation>,
 }
 
 impl History {
@@ -96,6 +96,33 @@ impl History {
     pub(super) fn append(mut self, entry: &Dictation, limit: usize) -> Result<()> {
         self.entries.push(entry.clone());
         self.trim(limit)
+    }
+
+    /// Import is additive, unlike normal recording retention. Never make room
+    /// for an import by evicting a saved transcript or its audio.
+    pub(super) fn import_newest(
+        mut self,
+        newest_first: impl Iterator<Item = Dictation>,
+        limit: usize,
+    ) -> Result<usize> {
+        let before = self.entries.len();
+        let free = limit.saturating_sub(before);
+        if free == 0 {
+            return Ok(0);
+        }
+        let mut have: std::collections::HashSet<_> =
+            self.entries.iter().map(|d| d.at.timestamp()).collect();
+        self.entries.extend(
+            newest_first
+                .filter(|d| have.insert(d.at.timestamp()))
+                .take(free),
+        );
+        let added = self.entries.len() - before;
+        if added > 0 {
+            self.entries.sort_by_key(|d| d.at);
+            self.commit()?;
+        }
+        Ok(added)
     }
 
     pub(super) fn trim(mut self, limit: usize) -> Result<()> {
@@ -161,7 +188,7 @@ impl History {
         DeleteOutcome::Complete
     }
 
-    pub(super) fn commit(&self) -> Result<()> {
+    fn commit(&self) -> Result<()> {
         let tmp = self.path.with_extension("tmp");
         let mut data = Vec::new();
         for entry in &self.entries {
@@ -189,6 +216,41 @@ mod tests {
             audio: None,
             app: None,
         }
+    }
+
+    #[test]
+    fn import_only_fills_free_slots_and_preserves_existing_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.jsonl");
+        let lock = || History::lock(file.clone()).unwrap();
+        for second in [1, 4] {
+            record_with_audio(file.clone(), entry(second), &[0.; 160], 2).unwrap();
+        }
+        let original = fs::read(&file).unwrap();
+        let rows = lock().entries;
+        let wavs = || {
+            rows.iter()
+                .map(|d| fs::read(d.audio.as_ref().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let audio = wavs();
+        let import = |limit| {
+            lock()
+                .import_newest([6, 6, 4, 3, 2].into_iter().map(entry), limit)
+                .unwrap()
+        };
+        for limit in [2, 1, 0] {
+            assert_eq!(import(limit), 0);
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+        assert_eq!(import(4), 2);
+        assert_eq!(
+            lock().entries,
+            vec![rows[0].clone(), entry(3), rows[1].clone(), entry(6)]
+        );
+        assert_eq!(import(5), 1);
+        assert_eq!(import(6), 0);
+        assert_eq!(wavs(), audio);
     }
 
     #[test]

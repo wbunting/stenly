@@ -482,7 +482,7 @@ fn sqlite(db: &Path, sql: &str) -> Vec<Vec<String>> {
 
 /// Read VoiceInk's vocabulary, replacements, mic priority and history.
 /// With `apply_history`, the history is merged into Stenly's (text only;
-/// existing entries at the same timestamp are skipped).
+/// fill unused slots newest first, skipping existing timestamps).
 pub fn import_voiceink(apply_history: bool, history_limit: usize) -> Result<VoiceInkImport> {
     let dir = voiceink_dir().ok_or_else(|| anyhow::anyhow!("VoiceInk isn't installed (no data folder)"))?;
     let mut out = VoiceInkImport::default();
@@ -518,25 +518,21 @@ pub fn import_voiceink(apply_history: bool, history_limit: usize) -> Result<Voic
         &dir.join("default.store"),
         "select ZTIMESTAMP, ZDURATION, ZTEXT, coalesce(ZENHANCEDTEXT,'') from ZTRANSCRIPTION where ZTRANSCRIPTIONSTATUS is null or ZTRANSCRIPTIONSTATUS != 'failed' order by ZTIMESTAMP",
     );
-    out.dictations = rows.len();
-    if apply_history && history_limit > 0 {
-        let mut history = History::lock(history_file())?;
-        let all = &mut history.entries;
-        let have: std::collections::HashSet<i64> = all.iter().map(|d| d.at.timestamp()).collect();
-        for r in rows {
-            let [ts, dur, text, enh] = r.as_slice() else { continue };
+    if !apply_history {
+        out.dictations = rows.len();
+    } else if history_limit > 0 {
+        let newest = rows.into_iter().rev().filter_map(|r| {
+            let [ts, dur, text, enh] = r.as_slice() else { return None };
             // Core Data timestamps are seconds since 2001-01-01.
-            let Ok(t) = ts.parse::<f64>() else { continue };
-            let unix = t + 978_307_200.0;
-            let Some(at) = DateTime::from_timestamp(unix as i64, ((unix.fract()) * 1e9) as u32).map(|d| d.with_timezone(&Local)) else { continue };
-            if have.contains(&at.timestamp()) || text.trim().is_empty() || text.starts_with("Transcription Failed") {
-                continue;
+            let unix = ts.parse::<f64>().ok()? + 978_307_200.0;
+            let at = DateTime::from_timestamp(unix as i64, (unix.fract() * 1e9) as u32)?.with_timezone(&Local);
+            if text.trim().is_empty() || text.starts_with("Transcription Failed") {
+                return None;
             }
             let enhanced = Some(enh.trim().to_string()).filter(|e| !e.is_empty() && !e.starts_with("Enhancement failed"));
-            all.push(Dictation { at, duration: dur.parse().unwrap_or(0.0), text: text.clone(), enhanced, app: Some("VoiceInk".into()), audio: None });
-        }
-        all.sort_by_key(|d| d.at);
-        history.trim(history_limit)?;
+            Some(Dictation { at, duration: dur.parse().unwrap_or(0.0), text: text.clone(), enhanced, app: Some("VoiceInk".into()), audio: None })
+        });
+        out.dictations = History::lock(history_file())?.import_newest(newest, history_limit)?;
     }
     Ok(out)
 }
