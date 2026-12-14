@@ -445,6 +445,11 @@ impl DictationController {
                 Some(())
             })
             .expect("spawn dictation writer");
+        // Linux needs compositor IPC for focus. Don't block the recording
+        // controls on it; the paste worker checks the actual target later.
+        #[cfg(target_os = "linux")]
+        let app = None;
+        #[cfg(not(target_os = "linux"))]
         let app = self.injector.frontmost_app();
         let selected = if cfg.dictation.ai_cleanup { self.injector.selected_text() } else { None };
         if cfg.dictation.ai_cleanup {
@@ -604,7 +609,7 @@ impl DictationController {
             // Dev/test guard: STENLY_PASTE_ONLY_INTO=<app name> pastes only when that
             // app has focus (automated tests must never type into the user's apps).
             if let Ok(only) = std::env::var("STENLY_PASTE_ONLY_INTO") {
-                let front = injector.frontmost_app().unwrap_or_default();
+                let front = cx.background_spawn(async move { injector.frontmost_app() }).await.unwrap_or_default();
                 if front != only {
                     tracing::warn!(%front, %only, "test guard: not pasting into this app");
                     let _ = this.update(cx, |this, cx| this.notice(format!("(test) skipped paste into {front}"), cx));
@@ -626,8 +631,8 @@ impl DictationController {
             let at = chrono::Local::now();
             let limit = cfg.dictation.history_limit;
             let entry = Dictation { at, duration: secs, text, enhanced, app, audio: None };
-            // Retain an additional lease through detached durable history/WAV
-            // persistence, including paste-error paths.
+            // Stay busy until Paste last can read this entry. Keep a separate
+            // lease in the writer in case the controller is dropped mid-write.
             let persistence = stenly_core::update::Activity::begin();
             cx.background_spawn(async move {
                 let _persistence = persistence;
@@ -635,7 +640,7 @@ impl DictationController {
                     tracing::warn!(error = %format!("{e:#}"), "couldn't save dictation history");
                 }
             })
-            .detach();
+            .await;
             if let Err(e) = &pasted {
                 tracing::warn!(error = %format!("{e:#}"), "dictation paste failed");
             } else {
@@ -649,7 +654,8 @@ impl DictationController {
                     cx.emit(DictationEvent::Changed);
                     cx.notify();
                 }
-                Err(e) => this.notice(format!("{e:#}. The text is on your clipboard."), cx),
+                // Only the injector knows whether a failed paste left text to recover.
+                Err(e) => this.notice(format!("{e:#}"), cx),
             });
         });
         self.work.retain(|t| !t.is_ready());
@@ -686,6 +692,10 @@ impl DictationController {
 
     /// Paste the most recent dictation again (⌥⌘V by default).
     pub fn paste_last(&mut self, cx: &mut Context<Self>) {
+        // Don't replay the previous entry while the current one is pending.
+        if self.is_busy() {
+            return;
+        }
         let restore = {
             let d = self.config(cx).dictation;
             d.restore_clipboard.then(|| Duration::from_secs_f32(d.restore_clipboard_secs.clamp(0.3, 10.0)))

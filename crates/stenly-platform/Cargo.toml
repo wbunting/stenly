@@ -20,6 +20,9 @@ cpal.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 serde_json.workspace = true
+rustix = { version = "1", features = ["event", "fs", "pipe"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cidre = { version = "0.29", default-features = false, features = ["core_audio", "dispatch", "av", "blocks", "async", "macos_14_2"] }
