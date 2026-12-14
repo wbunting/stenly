@@ -80,7 +80,7 @@ fn main() {
         if let Ok(a) = std::env::var("STENLY_APPEARANCE") {
             cx.set_window_appearance(Some(if a == "light" { gpui::WindowAppearance::Light } else { gpui::WindowAppearance::Dark }));
         }
-        theme::sync(cx);
+        theme::init(cx);
         // Any quit path (Cmd-Q, Dock, tray, logout): stop and reap speech workers.
         cx.on_app_quit(|_| {
             // Inference is isolated: killing a worker cannot tear down the GUI's

@@ -60,6 +60,7 @@ pub fn open(controller: Entity<Controller>, cx: &mut App) -> Option<WindowHandle
                 ..Default::default()
             },
             |window, cx| {
+                theme::window_opened(cx);
                 crate::configure_native(window, controller.read(cx).shell.as_ref());
                 cx.new(|cx| {
                     let sub = cx.observe(&controller, |_: &mut Onboarding, _, cx| cx.notify());
@@ -70,6 +71,8 @@ pub fn open(controller: Entity<Controller>, cx: &mut App) -> Option<WindowHandle
                     let ctrl_act = controller.clone();
                     let act = cx.observe_window_activation(window, move |_: &mut Onboarding, window, cx| {
                         if window.is_window_active() {
+                            #[cfg(target_os = "linux")]
+                            theme::linux::refresh_fallback(cx);
                             ctrl_act.update(cx, |c, cx| {
                                 c.refresh_permissions();
                                 cx.notify();

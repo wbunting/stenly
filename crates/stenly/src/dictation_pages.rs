@@ -2,7 +2,7 @@
 //! Same grammar as the other settings pages (grouped cards, 48 pt rows).
 
 use crate::icons::{self, icon};
-use crate::main_window::MainWindow;
+use crate::main_window::{MainWindow, Page};
 use crate::theme;
 use crate::ui::{self, Btn};
 use chrono::Local;
@@ -10,8 +10,50 @@ use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedSt
 use stenly_core::config::{ShortcutMode, StreamMode};
 use stenly_core::platform::{Permission, PermissionState};
 
+/// Allocate session-local IDs before filtering. Reuse them only for unchanged
+/// rows, even if several imported entries share the same timestamp.
+pub(crate) struct HistoryRow {
+    id: u64,
+    entry: stenly_core::dictation::Dictation,
+}
+
+pub(crate) fn history_rows(previous: Vec<HistoryRow>, history: Vec<stenly_core::dictation::Dictation>) -> Vec<HistoryRow> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let mut by_time = std::collections::HashMap::<_, Vec<_>>::new();
+    for row in previous {
+        by_time.entry(row.entry.at).or_default().push(row);
+    }
+    history.into_iter().map(|entry| {
+        if let Some(group) = by_time.get_mut(&entry.at)
+            && let Some(i) = group.iter().position(|row| row.entry == entry)
+        {
+            return group.swap_remove(i);
+        }
+        HistoryRow { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), entry }
+    }).collect()
+}
+
 /// Three 19pt lines: cap the preview, never the metadata or disclosure control.
 const DICTATION_PREVIEW_HEIGHT: f32 = 3. * 19.;
+
+/// Saves rename a temporary file over the history file, so watch its parent
+/// even before the first dictation. Ignore reads (including our own reloads).
+fn history_watcher(path: &std::path::Path, changed: impl Fn() + Send + 'static) -> anyhow::Result<notify::RecommendedWatcher> {
+    use anyhow::Context as _;
+    use notify::{RecursiveMode, Watcher};
+
+    let dir = path.parent().context("missing history directory")?;
+    let name = path.file_name().context("missing history filename")?.to_owned();
+    std::fs::create_dir_all(dir)?;
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+        Ok(e) if e.need_rescan() || (!e.kind.is_access() && e.paths.iter().any(|p| p.file_name() == Some(&name))) => changed(),
+        Err(e) => tracing::warn!(error = %e, "dictation history watch failed"),
+        _ => {}
+    })?;
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
 
 impl MainWindow {
     pub(crate) fn refresh_mics(&mut self, cx: &mut Context<Self>) {
@@ -368,7 +410,7 @@ impl MainWindow {
                         entries.push(ui::MenuEntry::item("Remove from List"));
                         acts.push(2);
                         let (ctrl, prio) = (c1, p1);
-                        ui::more_button(("mic-more", i), entries, move |k, _, cx| {
+                        ui::more_button(SharedString::from(format!("mic-more-{i}-{id}")), entries, move |k, _, cx| {
                             let mut v = prio.clone();
                             match acts[k] {
                                 -1 => v.swap(i, i - 1),
@@ -436,17 +478,56 @@ impl MainWindow {
     }
 
     // ------------------------------------------------------------- History
+    pub(crate) fn watch_history(cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
+        // One pending refresh covers a burst of filesystem events.
+        let (tx, rx) = async_channel::bounded(1);
+        let watcher = history_watcher(&stenly_core::dictation::history_file(), move || {
+            let _ = tx.try_send(());
+        })
+        .inspect_err(|e| tracing::warn!(error = %e, "dictation history watcher unavailable"))
+        .ok()?;
+        Some(cx.spawn(async move |this, cx| {
+            let _watcher = watcher;
+            while rx.recv().await.is_ok() {
+                let _ = this.update(cx, |w, cx| {
+                    if w.page == Page::History {
+                        w.refresh_history(cx);
+                    }
+                });
+            }
+        }))
+    }
+
+    pub(crate) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        // Replacing the task prevents an older read from winning after a delete
+        // or another save. Leave the query and surviving disclosures alone.
+        self.history_load = Some(cx.spawn(async move |this, cx| {
+            let history = cx.background_spawn(async { stenly_core::dictation::history() }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.history = history_rows(std::mem::take(&mut w.history), history);
+                let saved: std::collections::HashSet<_> = w.history.iter().map(|row| row.id).collect();
+                w.expanded_dictations.retain(|id| saved.contains(id));
+                w.overflowing_dictations.retain(|id| saved.contains(id));
+                cx.notify();
+            });
+        }));
+    }
+
     pub(crate) fn history_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let q = self.history_query.read(cx).text().trim().to_lowercase();
-        let items: Vec<&stenly_core::dictation::Dictation> = self.history.iter().filter(|d| q.is_empty() || d.output().to_lowercase().contains(&q) || d.app.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))).take(300).collect();
+        let items: Vec<_> = self.history.iter().filter(|row| {
+            let d = &row.entry;
+            q.is_empty() || d.output().to_lowercase().contains(&q) || d.app.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))
+        }).take(300).collect();
         let today = Local::now().date_naive();
-        let total_words: usize = self.history.iter().map(|d| d.output().split_whitespace().count()).sum();
-        let total_secs: f32 = self.history.iter().map(|d| d.duration).sum();
+        let total_words: usize = self.history.iter().map(|row| row.entry.output().split_whitespace().count()).sum();
+        let total_secs: f32 = self.history.iter().map(|row| row.entry.duration).sum();
         let n = items.len();
         let rows: Vec<AnyElement> = items
             .into_iter()
             .enumerate()
-            .map(|(i, d)| {
+            .map(|(i, row)| {
+                let d = &row.entry;
                 let when = if d.at.date_naive() == today {
                     d.at.format("%-I:%M %p").to_string()
                 } else if Some(d.at.date_naive()) == today.pred_opt() {
@@ -459,16 +540,15 @@ impl MainWindow {
                     None => format!("{when} · {:.0}s", d.duration),
                 };
                 let text = d.output().to_string();
-                let at = d.at;
-                let expanded = self.expanded_dictations.contains(&at);
-                let overflowing = self.overflowing_dictations.contains(&at);
-                let disclosure_id = format!("dict-disclosure-{}", at.to_rfc3339());
+                let id = row.id;
+                let expanded = self.expanded_dictations.contains(&id);
+                let overflowing = self.overflowing_dictations.contains(&id);
+                let disclosure_id = format!("dict-disclosure-{}", id);
                 let measure_this = cx.entity().downgrade();
                 let this = cx.entity().downgrade();
                 let last = i + 1 == n;
                 div()
-                    .id(("dict", i))
-                    .group("dict")
+                    .id(SharedString::from(format!("dict-{}", id)))
                     .relative()
                     .flex()
                     .items_start()
@@ -493,7 +573,7 @@ impl MainWindow {
                                             .flex_shrink_0()
                                             .text_size(px(theme::BODY))
                                             .line_height(px(19.))
-                                            .child(gpui::Text::new(format!("dict-text-{}", at.to_rfc3339()).into(), text.clone().into())),
+                                            .child(gpui::Text::new(format!("dict-text-{}", id).into(), text.into())),
                                     )
                                     // Measure actual wrapped text, including explicit newlines.
                                     // Keep measuring while expanded and after a window resize.
@@ -501,13 +581,13 @@ impl MainWindow {
                                         let Some(bounds) = bounds.first() else { return };
                                         let overflows = bounds.size.height > px(DICTATION_PREVIEW_HEIGHT);
                                         let Some(this) = measure_this.upgrade() else { return };
-                                        if this.read(cx).overflowing_dictations.contains(&at) != overflows {
+                                        if this.read(cx).overflowing_dictations.contains(&id) != overflows {
                                             cx.defer(move |cx| {
                                                 this.update(cx, |w, cx| {
                                                     if overflows {
-                                                        w.overflowing_dictations.insert(at);
+                                                        w.overflowing_dictations.insert(id);
                                                     } else {
-                                                        w.overflowing_dictations.remove(&at);
+                                                        w.overflowing_dictations.remove(&id);
                                                     }
                                                     cx.notify();
                                                 });
@@ -541,10 +621,10 @@ impl MainWindow {
                                         .focus_visible(|s| s.bg(theme::hover()).border_color(theme::accent()))
                                         .child(icon(if expanded { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 10., theme::accent()))
                                         .child(if expanded { "Show less" } else { "Show more" })
-                                        .on_click(cx.listener(move |w, _, _, cx| w.toggle_dictation(at, cx)))
+                                        .on_click(cx.listener(move |w, _, _, cx| w.toggle_dictation(id, cx)))
                                         .on_key_down(cx.listener(move |w, event: &gpui::KeyDownEvent, _, cx| {
                                             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                                w.toggle_dictation(at, cx);
+                                                w.toggle_dictation(id, cx);
                                                 cx.stop_propagation();
                                             }
                                         })),
@@ -564,49 +644,50 @@ impl MainWindow {
                     .child({
                         // One "…" per row (System Settings → Wi-Fi), not a cluster of buttons.
                         let can_redo = d.audio.as_ref().is_some_and(|a| a.exists());
-                        let mut entries = vec![ui::MenuEntry { symbol: Some("doc.on.doc"), ..ui::MenuEntry::item("Copy") }];
+                        let mut entries = vec![ui::MenuEntry { symbol: Some("doc.on.doc"), ..ui::MenuEntry::item("Copy Transcript") }];
                         if can_redo {
                             entries.push(ui::MenuEntry { symbol: Some("arrow.clockwise"), ..ui::MenuEntry::item("Transcribe Again") });
                         }
                         entries.push(ui::MenuEntry::separator());
                         entries.push(ui::MenuEntry { symbol: Some("trash"), ..ui::MenuEntry::item("Delete") });
-                        let (text, entry, this) = (text.clone(), d.clone(), this.clone());
-                        let picks: Vec<&'static str> = entries.iter().map(|e| match e.title.as_str() {
-                            "Copy" => "copy",
-                            "Transcribe Again" => "redo",
-                            "Delete" => "delete",
-                            _ => "",
-                        }).collect();
-                        ui::more_button(("dict-more", i), entries, move |i, _, cx| match picks[i] {
-                            "copy" => {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                                let _ = this.update(cx, |w, cx| w.flash("Copied", cx));
+                        let delete = entries.len() - 1;
+                        let entry = d.clone();
+                        ui::more_button("dict-more", entries, move |i, _, cx| match i {
+                            0 => {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.output().to_owned()));
+                                let _ = this.update(cx, |w, cx| w.flash("Transcript copied", cx));
                             }
-                            "redo" => {
+                            1 if can_redo => {
                                 let Some(dict) = crate::dictation_entity() else { return };
                                 let this = this.clone();
                                 dict.update(cx, |d, cx| {
-                                    d.retranscribe(entry.clone(), cx, move |_, cx| {
-                                        let _ = this.update(cx, |w, cx| {
-                                            w.history = stenly_core::dictation::history();
-                                            cx.notify();
+                                    d.retranscribe(entry.clone(), cx, move |result, cx| {
+                                        let _ = this.update(cx, |w, cx| match result {
+                                            Some(_) => w.refresh_history(cx),
+                                            None => w.flash_error("Couldn't transcribe this dictation again", cx),
                                         });
                                     })
                                 });
                             }
-                            "delete" => {
-                                let _ = stenly_core::dictation::delete(at);
-                                let _ = this.update(cx, |w, cx| {
-                                    w.history = stenly_core::dictation::history();
-                                    w.expanded_dictations.remove(&at);
-                                    w.overflowing_dictations.remove(&at);
-                                    cx.notify();
-                                });
+                            i if i == delete => {
+                                let selected = entry.clone();
+                                let this = this.clone();
+                                cx.spawn(async move |cx| {
+                                    use stenly_core::dictation::{self, DeleteOutcome};
+                                    let result = cx.background_spawn(async move { dictation::delete(&selected) }).await;
+                                    let _ = this.update(cx, |w, cx| match result {
+                                        Ok(outcome) => {
+                                            w.refresh_history(cx);
+                                            if outcome == DeleteOutcome::AudioCleanupFailed {
+                                                w.flash_error("Transcript deleted, but the audio couldn't be removed", cx);
+                                            }
+                                        }
+                                        Err(_) => w.flash_error("Couldn't delete dictation", cx),
+                                    });
+                                }).detach();
                             }
                             _ => {}
                         })
-                        .invisible()
-                        .group_hover("dict", |s| s.visible())
                     })
                     .when(!last, |x| x.child(div().absolute().bottom_0().left(px(12.)).right(px(12.)).h(px(1.)).bg(theme::divider())))
                     .into_any_element()
@@ -641,14 +722,52 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn toggle_dictation(&mut self, at: chrono::DateTime<Local>, cx: &mut Context<Self>) {
-        if !self.expanded_dictations.remove(&at) {
-            self.expanded_dictations.insert(at);
+    fn toggle_dictation(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_dictations.remove(&id) {
+            self.expanded_dictations.insert(id);
         }
         cx.notify();
     }
 
     pub(crate) fn shortcut_label(s: &str) -> String {
         stenly_core::platform::Hotkey::parse(s).map(|h| h.label()).unwrap_or_else(|| "your shortcut".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn same_time_rows_keep_distinct_ids_before_and_after_a_filtered_refresh() {
+        let at = chrono::Local::now();
+        let row = |text: &str| stenly_core::dictation::Dictation {
+            at, duration: 1., text: text.into(), enhanced: None, app: None, audio: None,
+        };
+        let rows = super::history_rows(Vec::new(), vec![row("second"), row("first")]);
+        let selected = rows.iter().find(|r| r.entry.output() == "second").unwrap().id;
+        assert_ne!(selected, rows[1].id);
+        let rows = super::history_rows(rows, vec![row("third"), row("second"), row("first")]);
+        assert_eq!(rows[1].id, selected);
+        assert_ne!(rows[0].id, selected);
+    }
+
+    #[test]
+    fn history_watch_survives_first_save_and_atomic_replacement() {
+        use std::{fs, sync::mpsc, time::Duration};
+        let dir = std::env::temp_dir().join(format!("stenly-history-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = dir.join("history.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let file = path.clone();
+        let watcher = super::history_watcher(&path, move || {
+            let _ = tx.send(fs::read_to_string(&file).unwrap_or_default());
+        }).unwrap();
+        for text in ["first", "second"] {
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, text).unwrap();
+            fs::rename(tmp, &path).unwrap();
+            // Duplicate notifications may still be queued from the first save.
+            while rx.recv_timeout(Duration::from_secs(3)).unwrap() != text {}
+        }
+        drop(watcher);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

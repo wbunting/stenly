@@ -100,7 +100,7 @@ impl MainWindow {
                     let path = path.clone();
                     let title = m.title.clone();
                     let weak = cx.entity().downgrade();
-                    ui::more_button(("trash-more", i), vec![ui::MenuEntry { symbol: Some("trash"), ..ui::MenuEntry::item("Delete Permanently…") }], move |_, window, cx| {
+                    ui::more_button(gpui::SharedString::from(format!("trash-more-{path:?}")), vec![ui::MenuEntry { symbol: Some("trash"), ..ui::MenuEntry::item("Delete Permanently…") }], move |_, window, cx| {
                         let answer = window.prompt(
                             PromptLevel::Warning,
                             &format!("Delete “{title}” permanently?"),

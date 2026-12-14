@@ -531,7 +531,7 @@ impl MainWindow {
                         this.flash("Copied", cx);
                     }))
                 })
-                .child(ui::more_button(("rr-more", i), entries, move |k, _, cx| {
+                .child(ui::more_button(result_menu_id(dir, &r.recipe), entries, move |k, _, cx| {
                     let Some(this) = weak.upgrade() else { return };
                     this.update(cx, |this, cx| match acts[k] {
                         "copy" => {
@@ -558,6 +558,47 @@ impl MainWindow {
             })
             .into_any_element()
     }
+}
+
+// Rerunning a recipe moves its result to the front. Never transfer an
+// open menu (especially Remove) to the new occupant of a list index.
+fn result_menu_id(dir: &std::path::Path, recipe: &str) -> SharedString {
+    format!("rr-more-{dir:?}-{recipe}").into()
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[gpui::test]
+fn result_menu_stays_with_recipe_after_reorder(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, Render, point};
+
+    struct Results {
+        ids: [&'static str; 2],
+        removed: Vec<&'static str>,
+    }
+    impl Render for Results {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col().children(self.ids.map(|id| {
+                let this = cx.weak_entity();
+                ui::more_button(result_menu_id("meeting".as_ref(), id), vec![MenuEntry::item("Remove")], move |_, _, cx| {
+                    let _ = this.update(cx, |rows, _| rows.removed.push(id));
+                })
+            }))
+        }
+    }
+    let (rows, cx) = cx.add_window_view(|_, _| Results { ids: ["B", "A"], removed: vec![] });
+    cx.run_until_parked();
+    cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("more-menu").is_some());
+    rows.update(cx, |rows, cx| {
+        rows.ids.reverse();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("more-menu").expect("B's menu remains open");
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    rows.read_with(cx, |rows, _| assert_eq!(rows.removed, ["B"]));
 }
 
 fn card_shell() -> gpui::Div {

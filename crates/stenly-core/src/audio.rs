@@ -105,13 +105,18 @@ pub struct WavSink {
 
 impl WavSink {
     pub fn create(path: &Path) -> Result<Self> {
+        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        Self::from_file(file)
+    }
+
+    pub(crate) fn from_file(file: std::fs::File) -> Result<Self> {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: TARGET_RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
-        let writer = hound::WavWriter::create(path, spec).with_context(|| format!("creating {}", path.display()))?;
+        let writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec)?;
         Ok(Self { writer, samples_written: 0, since_flush: 0 })
     }
 

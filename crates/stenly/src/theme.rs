@@ -20,6 +20,23 @@ static ACCENT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 pub fn load_fonts(_cx: &mut App) {}
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
+pub fn init(cx: &mut App) {
+    sync(cx);
+    #[cfg(target_os = "linux")]
+    linux::init(cx);
+}
+
+/// GPUI learns the Linux portal preference asynchronously, sometimes while
+/// Stenly has only a tray icon and no window to receive an appearance event.
+pub fn window_opened(cx: &mut App) {
+    sync(cx);
+    #[cfg(target_os = "linux")]
+    linux::refresh_fallback(cx);
+}
+
 /// Re-read the system appearance + accent colour. Call at startup and from
 /// window appearance observers.
 pub fn sync(cx: &App) {
@@ -27,7 +44,12 @@ pub fn sync(cx: &App) {
     let dark = match std::env::var("STENLY_APPEARANCE").as_deref() {
         Ok("light") => false,
         Ok("dark") => true,
-        _ => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
+        _ => {
+            let dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+            #[cfg(target_os = "linux")]
+            let dark = linux::fallback(cx).unwrap_or(dark);
+            dark
+        }
     };
     DARK.store(dark, Ordering::Relaxed);
     // Dev: STENLY_ACCENT=multicolor|graphite (screenshots).
