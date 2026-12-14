@@ -340,8 +340,9 @@ pub fn history() -> Vec<Dictation> {
     v
 }
 
+/// Unlike display, replay must not silently skip a damaged latest entry.
 pub fn last() -> Option<Dictation> {
-    history().into_iter().next()
+    history_store::last(&history_file())
 }
 
 mod history_store;
@@ -359,18 +360,13 @@ pub fn record(d: &Dictation, limit: usize) -> Result<()> {
     History::lock(history_file())?.append(d, limit)
 }
 
-pub fn delete(at: DateTime<Local>) -> Result<DeleteOutcome> {
-    History::lock(history_file())?.delete(at)
+pub fn delete(selected: &Dictation) -> Result<DeleteOutcome> {
+    History::lock(history_file())?.delete(selected)
 }
 
-/// Replace one entry (matched by timestamp), e.g. after re-transcribing.
-pub fn update(entry: &Dictation) -> Result<()> {
-    let mut history = History::lock(history_file())?;
-    if let Some(e) = history.entries.iter_mut().find(|d| d.at == entry.at) {
-        *e = entry.clone();
-        history.commit()?;
-    }
-    Ok(())
+/// Replace only the original, unchanged row after re-transcription.
+pub fn update(selected: &Dictation, text: String, enhanced: Option<String>) -> Result<Dictation> {
+    History::lock(history_file())?.update(selected, text, enhanced)
 }
 
 pub fn clear() -> Result<()> {

@@ -2,12 +2,22 @@
 //! entire read-modify-rename operation: the history inode itself is replaced.
 use super::Dictation;
 use anyhow::Result;
+#[cfg(test)]
 use chrono::{DateTime, Local};
 use std::{
     fs::{self, File},
     io::ErrorKind,
     path::PathBuf,
 };
+
+pub(super) fn last(path: &std::path::Path) -> Option<Dictation> {
+    let data = fs::read_to_string(path).ok()?;
+    let mut latest = None;
+    for line in data.lines() {
+        latest = Some(serde_json::from_str(line).ok()?);
+    }
+    latest
+}
 
 fn new_audio(dir: &std::path::Path, samples: &[f32]) -> Result<tempfile::TempPath> {
     fs::create_dir_all(dir)?;
@@ -98,10 +108,42 @@ impl History {
         Ok(())
     }
 
-    pub(super) fn delete(mut self, at: DateTime<Local>) -> Result<DeleteOutcome> {
-        let Some(index) = self.entries.iter().position(|d| d.at == at) else {
-            return Ok(DeleteOutcome::Complete);
+    // Timestamps can repeat in legacy or imported history. Never guess if a
+    // row has changed, disappeared or has an indistinguishable duplicate.
+    fn selected_index(&self, selected: &Dictation) -> Result<usize> {
+        let mut matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| *d == selected);
+        let (index, _) = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("dictation changed or removed"))?;
+        anyhow::ensure!(matches.next().is_none(), "ambiguous dictation");
+        Ok(index)
+    }
+
+    pub(super) fn update(
+        mut self,
+        selected: &Dictation,
+        text: String,
+        enhanced: Option<String>,
+    ) -> Result<Dictation> {
+        anyhow::ensure!(!text.trim().is_empty(), "no words recognized");
+        let index = self.selected_index(selected)?;
+        let enhanced = enhanced.filter(|s| !s.trim().is_empty());
+        let updated = Dictation {
+            text,
+            enhanced,
+            ..selected.clone()
         };
+        self.entries[index] = updated.clone();
+        self.commit()?;
+        Ok(updated)
+    }
+
+    pub(super) fn delete(mut self, selected: &Dictation) -> Result<DeleteOutcome> {
+        let index = self.selected_index(selected)?;
         let removed = self.entries.remove(index);
         self.commit()?;
         Ok(self.cleanup(removed))
@@ -160,12 +202,56 @@ mod tests {
             .clone()
             .unwrap();
         let original = fs::read(&previous).unwrap();
-        let malformed = [fs::read(&file).unwrap(), b"broken\n".to_vec()].concat();
+        let valid = fs::read(&file).unwrap();
+        let malformed = [b"broken\n".as_slice(), &valid].concat();
         fs::write(&file, &malformed).unwrap();
         assert!(save(entry(2)).is_err());
         assert_eq!(fs::read(&file).unwrap(), malformed);
         assert_eq!(fs::read(&previous).unwrap(), original);
         assert_eq!(fs::read_dir(previous.parent().unwrap()).unwrap().count(), 1);
+        assert!(
+            last(&file).is_none(),
+            "must not replay the older valid entry"
+        );
+        fs::write(&file, valid).unwrap();
+        save(entry(3)).unwrap();
+        assert_eq!(last(&file).unwrap().text, entry(3).text);
+    }
+
+    #[test]
+    fn equal_timestamps_use_the_exact_selected_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.jsonl");
+        let lock = || History::lock(file.clone()).unwrap();
+        for text in ["first", "second"] {
+            let row = Dictation {
+                text: text.into(),
+                enhanced: Some(format!("Edited {text}")),
+                ..entry(1)
+            };
+            record_with_audio(file.clone(), row, &[0.; 160], 10).unwrap();
+        }
+        let rows = lock().entries;
+        let selected = rows
+            .iter()
+            .rev()
+            .find(|d| d.output().contains("second"))
+            .unwrap();
+        let wav = selected.audio.as_ref().unwrap();
+        let original = fs::read(wav).unwrap();
+        assert!(lock().update(selected, "  ".into(), None).is_err());
+        assert_eq!(lock().entries, rows);
+        assert_eq!(fs::read(wav).unwrap(), original);
+        let changed = lock().update(selected, "Revised".into(), None).unwrap();
+        assert!(lock().delete(selected).is_err(), "reject stale selection");
+        assert_eq!(lock().entries, vec![rows[0].clone(), changed.clone()]);
+        lock().delete(&changed).unwrap();
+        assert!(!wav.exists());
+        assert!(rows[0].audio.as_ref().unwrap().exists());
+        assert_eq!(lock().entries, vec![rows[0].clone()]);
+        lock().append(&rows[0], 10).unwrap();
+        assert!(lock().delete(&rows[0]).is_err());
+        assert!(lock().update(&rows[0], "Revised".into(), None).is_err());
     }
 
     #[test]
@@ -177,7 +263,7 @@ mod tests {
         std::thread::scope(|scope| {
             let deleting = lock();
             let appending = scope.spawn(|| lock().append(&entry(2), 10).unwrap());
-            deleting.delete(entry(1).at).unwrap();
+            deleting.delete(&entry(1)).unwrap();
             appending.join().unwrap();
         });
         assert_eq!(lock().entries, vec![entry(2)]);
@@ -193,7 +279,7 @@ mod tests {
             audio: Some(audio.clone()),
             ..entry(1)
         };
-        let delete = || History::lock(file.clone())?.delete(row.at);
+        let delete = || History::lock(file.clone())?.delete(&row);
         History::lock(file.clone())
             .unwrap()
             .append(&row, 10)
@@ -223,7 +309,7 @@ mod tests {
         };
         lock().append(&row, 10).unwrap();
         assert_eq!(
-            lock().delete(row.at).unwrap(),
+            lock().delete(&row).unwrap(),
             DeleteOutcome::AudioCleanupFailed
         );
         assert!(lock().entries.is_empty());

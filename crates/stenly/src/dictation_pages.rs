@@ -10,6 +10,30 @@ use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedSt
 use stenly_core::config::{ShortcutMode, StreamMode};
 use stenly_core::platform::{Permission, PermissionState};
 
+/// Allocate session-local IDs before filtering. Reuse them only for unchanged
+/// rows, even if several imported entries share the same timestamp.
+pub(crate) struct HistoryRow {
+    id: u64,
+    entry: stenly_core::dictation::Dictation,
+}
+
+pub(crate) fn history_rows(previous: Vec<HistoryRow>, history: Vec<stenly_core::dictation::Dictation>) -> Vec<HistoryRow> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let mut by_time = std::collections::HashMap::<_, Vec<_>>::new();
+    for row in previous {
+        by_time.entry(row.entry.at).or_default().push(row);
+    }
+    history.into_iter().map(|entry| {
+        if let Some(group) = by_time.get_mut(&entry.at)
+            && let Some(i) = group.iter().position(|row| row.entry == entry)
+        {
+            return group.swap_remove(i);
+        }
+        HistoryRow { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), entry }
+    }).collect()
+}
+
 /// Three 19pt lines: cap the preview, never the metadata or disclosure control.
 const DICTATION_PREVIEW_HEIGHT: f32 = 3. * 19.;
 
@@ -480,10 +504,10 @@ impl MainWindow {
         self.history_load = Some(cx.spawn(async move |this, cx| {
             let history = cx.background_spawn(async { stenly_core::dictation::history() }).await;
             let _ = this.update(cx, |w, cx| {
-                let saved: std::collections::HashSet<_> = history.iter().map(|d| d.at).collect();
-                w.expanded_dictations.retain(|at| saved.contains(at));
-                w.overflowing_dictations.retain(|at| saved.contains(at));
-                w.history = history;
+                w.history = history_rows(std::mem::take(&mut w.history), history);
+                let saved: std::collections::HashSet<_> = w.history.iter().map(|row| row.id).collect();
+                w.expanded_dictations.retain(|id| saved.contains(id));
+                w.overflowing_dictations.retain(|id| saved.contains(id));
                 cx.notify();
             });
         }));
@@ -491,15 +515,19 @@ impl MainWindow {
 
     pub(crate) fn history_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let q = self.history_query.read(cx).text().trim().to_lowercase();
-        let items: Vec<&stenly_core::dictation::Dictation> = self.history.iter().filter(|d| q.is_empty() || d.output().to_lowercase().contains(&q) || d.app.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))).take(300).collect();
+        let items: Vec<_> = self.history.iter().filter(|row| {
+            let d = &row.entry;
+            q.is_empty() || d.output().to_lowercase().contains(&q) || d.app.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))
+        }).take(300).collect();
         let today = Local::now().date_naive();
-        let total_words: usize = self.history.iter().map(|d| d.output().split_whitespace().count()).sum();
-        let total_secs: f32 = self.history.iter().map(|d| d.duration).sum();
+        let total_words: usize = self.history.iter().map(|row| row.entry.output().split_whitespace().count()).sum();
+        let total_secs: f32 = self.history.iter().map(|row| row.entry.duration).sum();
         let n = items.len();
         let rows: Vec<AnyElement> = items
             .into_iter()
             .enumerate()
-            .map(|(i, d)| {
+            .map(|(i, row)| {
+                let d = &row.entry;
                 let when = if d.at.date_naive() == today {
                     d.at.format("%-I:%M %p").to_string()
                 } else if Some(d.at.date_naive()) == today.pred_opt() {
@@ -512,15 +540,15 @@ impl MainWindow {
                     None => format!("{when} · {:.0}s", d.duration),
                 };
                 let text = d.output().to_string();
-                let at = d.at;
-                let expanded = self.expanded_dictations.contains(&at);
-                let overflowing = self.overflowing_dictations.contains(&at);
-                let disclosure_id = format!("dict-disclosure-{}", at.to_rfc3339());
+                let id = row.id;
+                let expanded = self.expanded_dictations.contains(&id);
+                let overflowing = self.overflowing_dictations.contains(&id);
+                let disclosure_id = format!("dict-disclosure-{}", id);
                 let measure_this = cx.entity().downgrade();
                 let this = cx.entity().downgrade();
                 let last = i + 1 == n;
                 div()
-                    .id(SharedString::from(format!("dict-{}", at.to_rfc3339())))
+                    .id(SharedString::from(format!("dict-{}", id)))
                     .relative()
                     .flex()
                     .items_start()
@@ -545,7 +573,7 @@ impl MainWindow {
                                             .flex_shrink_0()
                                             .text_size(px(theme::BODY))
                                             .line_height(px(19.))
-                                            .child(gpui::Text::new(format!("dict-text-{}", at.to_rfc3339()).into(), text.into())),
+                                            .child(gpui::Text::new(format!("dict-text-{}", id).into(), text.into())),
                                     )
                                     // Measure actual wrapped text, including explicit newlines.
                                     // Keep measuring while expanded and after a window resize.
@@ -553,13 +581,13 @@ impl MainWindow {
                                         let Some(bounds) = bounds.first() else { return };
                                         let overflows = bounds.size.height > px(DICTATION_PREVIEW_HEIGHT);
                                         let Some(this) = measure_this.upgrade() else { return };
-                                        if this.read(cx).overflowing_dictations.contains(&at) != overflows {
+                                        if this.read(cx).overflowing_dictations.contains(&id) != overflows {
                                             cx.defer(move |cx| {
                                                 this.update(cx, |w, cx| {
                                                     if overflows {
-                                                        w.overflowing_dictations.insert(at);
+                                                        w.overflowing_dictations.insert(id);
                                                     } else {
-                                                        w.overflowing_dictations.remove(&at);
+                                                        w.overflowing_dictations.remove(&id);
                                                     }
                                                     cx.notify();
                                                 });
@@ -593,10 +621,10 @@ impl MainWindow {
                                         .focus_visible(|s| s.bg(theme::hover()).border_color(theme::accent()))
                                         .child(icon(if expanded { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 10., theme::accent()))
                                         .child(if expanded { "Show less" } else { "Show more" })
-                                        .on_click(cx.listener(move |w, _, _, cx| w.toggle_dictation(at, cx)))
+                                        .on_click(cx.listener(move |w, _, _, cx| w.toggle_dictation(id, cx)))
                                         .on_key_down(cx.listener(move |w, event: &gpui::KeyDownEvent, _, cx| {
                                             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                                w.toggle_dictation(at, cx);
+                                                w.toggle_dictation(id, cx);
                                                 cx.stop_propagation();
                                             }
                                         })),
@@ -642,10 +670,11 @@ impl MainWindow {
                                 });
                             }
                             i if i == delete => {
+                                let selected = entry.clone();
                                 let this = this.clone();
                                 cx.spawn(async move |cx| {
                                     use stenly_core::dictation::{self, DeleteOutcome};
-                                    let result = cx.background_spawn(async move { dictation::delete(at) }).await;
+                                    let result = cx.background_spawn(async move { dictation::delete(&selected) }).await;
                                     let _ = this.update(cx, |w, cx| match result {
                                         Ok(outcome) => {
                                             w.refresh_history(cx);
@@ -693,9 +722,9 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn toggle_dictation(&mut self, at: chrono::DateTime<Local>, cx: &mut Context<Self>) {
-        if !self.expanded_dictations.remove(&at) {
-            self.expanded_dictations.insert(at);
+    fn toggle_dictation(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_dictations.remove(&id) {
+            self.expanded_dictations.insert(id);
         }
         cx.notify();
     }
@@ -707,6 +736,20 @@ impl MainWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_time_rows_keep_distinct_ids_before_and_after_a_filtered_refresh() {
+        let at = chrono::Local::now();
+        let row = |text: &str| stenly_core::dictation::Dictation {
+            at, duration: 1., text: text.into(), enhanced: None, app: None, audio: None,
+        };
+        let rows = super::history_rows(Vec::new(), vec![row("second"), row("first")]);
+        let selected = rows.iter().find(|r| r.entry.output() == "second").unwrap().id;
+        assert_ne!(selected, rows[1].id);
+        let rows = super::history_rows(rows, vec![row("third"), row("second"), row("first")]);
+        assert_eq!(rows[1].id, selected);
+        assert_ne!(rows[0].id, selected);
+    }
+
     #[test]
     fn history_watch_survives_first_save_and_atomic_replacement() {
         use std::{fs, sync::mpsc, time::Duration};

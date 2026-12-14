@@ -43,6 +43,8 @@ pub struct DictationController {
     level: Arc<AtomicU32>,
     pub hotkeys_error: Option<String>,
     pub last_error: Option<String>,
+    /// A failed or disabled save must not let Paste Last replay an older row.
+    replay_blocked: bool,
     pub keyboard_guard: stenly_core::keyboard_guard::KeyboardGuard,
     _keyboard_monitor: Task<()>,
     controller: Entity<Controller>,
@@ -93,6 +95,7 @@ impl DictationController {
             level: Arc::new(AtomicU32::new(0)),
             hotkeys_error: None,
             last_error: None,
+            replay_blocked: false,
             keyboard_guard: Default::default(),
             _keyboard_monitor: cx.spawn(async move |this, cx: &mut AsyncApp| {
                 loop {
@@ -634,28 +637,33 @@ impl DictationController {
             // Stay busy until Paste last can read this entry. Keep a separate
             // lease in the writer in case the controller is dropped mid-write.
             let persistence = stenly_core::update::Activity::begin();
-            cx.background_spawn(async move {
+            let saved = cx.background_spawn(async move {
                 let _persistence = persistence;
-                if let Err(e) = dictation::record_with_audio(entry, &audio, limit) {
-                    tracing::warn!(error = %format!("{e:#}"), "couldn't save dictation history");
-                }
-            })
-            .await;
+                dictation::record_with_audio(entry, &audio, limit)
+            }).await;
+            if saved.is_err() {
+                tracing::warn!("couldn't save dictation history");
+            }
             if let Err(e) = &pasted {
                 tracing::warn!(error = %format!("{e:#}"), "dictation paste failed");
             } else {
                 tracing::info!("dictation pasted");
             }
-            let _ = this.update(cx, |this, cx| match pasted {
-                Ok(()) => {
-                    this.phase = Phase::Idle;
-                    this.update_activity = None;
-                    this.active_slot = None;
-                    cx.emit(DictationEvent::Changed);
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                this.replay_blocked = saved.is_err() || limit == 0;
+                if saved.is_err() {
+                    let msg = if pasted.is_err() { "Couldn't paste or save dictation" } else { "Couldn't save dictation history" };
+                    return this.notice(msg.into(), cx);
                 }
-                // Only the injector knows whether a failed paste left text to recover.
-                Err(e) => this.notice(format!("{e:#}"), cx),
+                if let Err(e) = pasted {
+                    // Only the injector knows whether a failed paste left text to recover.
+                    return this.notice(format!("{e:#}"), cx);
+                }
+                this.phase = Phase::Idle;
+                this.update_activity = None;
+                this.active_slot = None;
+                cx.emit(DictationEvent::Changed);
+                cx.notify();
             });
         });
         self.work.retain(|t| !t.is_ready());
@@ -698,6 +706,9 @@ impl DictationController {
         }
         let restore = {
             let d = self.config(cx).dictation;
+            if self.replay_blocked || d.history_limit == 0 {
+                return self.notice("Latest dictation wasn't saved".into(), cx);
+            }
             d.restore_clipboard.then(|| Duration::from_secs_f32(d.restore_clipboard_secs.clamp(0.3, 10.0)))
         };
         let inj = self.injector.clone();
@@ -723,13 +734,13 @@ impl DictationController {
                 .background_spawn(async move {
                     let path = entry.audio.clone().ok_or_else(|| anyhow::anyhow!("no audio saved for this dictation"))?;
                     let audio = stenly_core::audio::read_wav_16k_mono(&path)?;
+                    anyhow::ensure!(audio.len() >= stenly_core::audio::TARGET_RATE as usize / 4, "dictation too short");
                     let asr = stenly_asr::DICTATION_ASR.get(&cfg.asr, &cfg.paths().models_dir)?;
                     let text = dictation::clean(&asr.transcribe_clip(&audio), &cfg.dictation, &cfg.asr.vocabulary);
                     asr.check_health()?;
+                    anyhow::ensure!(!text.trim().is_empty(), "no words recognized");
                     let enhanced = if cfg.dictation.ai_cleanup { dictation::ai_cleanup(&cfg, &text).ok() } else { None };
-                    let new = Dictation { text, enhanced, ..entry };
-                    dictation::update(&new)?;
-                    anyhow::Ok(new)
+                    dictation::update(&entry, text, enhanced)
                 })
                 .await;
             if let Err(e) = &r {

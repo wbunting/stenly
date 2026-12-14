@@ -98,13 +98,13 @@ pub struct MainWindow {
     pub(crate) sc_paste: Entity<crate::shortcut_field::ShortcutField>,
     pub(crate) rep_from: Entity<TextInput>,
     pub(crate) rep_to: Entity<TextInput>,
-    pub(crate) history: Vec<stenly_core::dictation::Dictation>,
+    pub(crate) history: Vec<crate::dictation_pages::HistoryRow>,
     pub(crate) history_query: Entity<TextInput>,
     pub(crate) history_load: Option<Task<()>>,
     _history_watch: Option<Task<()>>,
-    /// Saved timestamps keep disclosure state stable when the list is filtered.
-    pub(crate) expanded_dictations: HashSet<chrono::DateTime<Local>>,
-    pub(crate) overflowing_dictations: HashSet<chrono::DateTime<Local>>,
+    /// Session-local row IDs keep disclosure state stable when the list is filtered.
+    pub(crate) expanded_dictations: HashSet<u64>,
+    pub(crate) overflowing_dictations: HashSet<u64>,
     pub(crate) mics: Vec<stenly_core::platform::InputDevice>,
     /// Send to… and Settings → Destinations.
     pub(crate) dest_ui: Entity<crate::destinations_ui::DestUi>,
@@ -614,7 +614,7 @@ pub fn open(controller: Entity<Controller>, page: Option<Page>, cx: &mut App) ->
                         rep_to,
                         _history_watch: MainWindow::watch_history(cx),
                         history_load: None,
-                        history: stenly_core::dictation::history(),
+                        history: crate::dictation_pages::history_rows(Vec::new(), stenly_core::dictation::history()),
                         history_query,
                         expanded_dictations: HashSet::new(),
                         overflowing_dictations: HashSet::new(),
