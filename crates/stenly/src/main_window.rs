@@ -100,6 +100,8 @@ pub struct MainWindow {
     pub(crate) rep_to: Entity<TextInput>,
     pub(crate) history: Vec<stenly_core::dictation::Dictation>,
     pub(crate) history_query: Entity<TextInput>,
+    pub(crate) history_load: Option<Task<()>>,
+    _history_watch: Option<Task<()>>,
     /// Saved timestamps keep disclosure state stable when the list is filtered.
     pub(crate) expanded_dictations: HashSet<chrono::DateTime<Local>>,
     pub(crate) overflowing_dictations: HashSet<chrono::DateTime<Local>>,
@@ -124,7 +126,11 @@ pub fn open(controller: Entity<Controller>, page: Option<Page>, cx: &mut App) ->
             controller.read(cx).shell.raise_window(TITLE);
             let _ = h.update(cx, |this, window, cx| {
                 if let Some(p) = page {
-                    this.page = p;
+                    if p == Page::History {
+                        this.go(p, cx);
+                    } else {
+                        this.page = p;
+                    }
                     if p == Page::Summaries {
                         this.controller.update(cx, |c, cx| c.watch_summaries(cx));
                     }
@@ -162,6 +168,7 @@ pub fn open(controller: Entity<Controller>, page: Option<Page>, cx: &mut App) ->
                 ..Default::default()
             },
             |window, cx| {
+                theme::window_opened(cx);
                 crate::configure_native(window, controller.read(cx).shell.as_ref());
                 cx.new(|cx| {
                     let sub = cx.observe(&controller, |_: &mut MainWindow, _, cx| cx.notify());
@@ -175,6 +182,8 @@ pub fn open(controller: Entity<Controller>, page: Option<Page>, cx: &mut App) ->
                     let ctrl_act = controller.clone();
                     let act = cx.observe_window_activation(window, move |this: &mut MainWindow, window, cx| {
                         if window.is_window_active() {
+                            #[cfg(target_os = "linux")]
+                            theme::linux::refresh_fallback(cx);
                             if this.page == Page::Home && this.meeting.is_none() {
                                 let cfg = ctrl_act.read(cx).config.clone();
                                 this.browser.update(cx, |b, cx| b.refresh(cfg, cx));
@@ -603,6 +612,8 @@ pub fn open(controller: Entity<Controller>, page: Option<Page>, cx: &mut App) ->
                         sc_paste,
                         rep_from,
                         rep_to,
+                        _history_watch: MainWindow::watch_history(cx),
+                        history_load: None,
                         history: stenly_core::dictation::history(),
                         history_query,
                         expanded_dictations: HashSet::new(),
@@ -1907,7 +1918,7 @@ impl MainWindow {
             self.refresh_mics(cx);
         }
         if matches!(page, Page::History) {
-            self.history = stenly_core::dictation::history();
+            self.refresh_history(cx);
         }
         if matches!(page, Page::Trash) {
             self.refresh_trash(cx);

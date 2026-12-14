@@ -6225,6 +6225,8 @@ name = "stenly"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "ashpd",
+ "async-channel",
  "chrono",
  "crossbeam-channel",
  "directories",

@@ -2,7 +2,7 @@
 //! Same grammar as the other settings pages (grouped cards, 48 pt rows).
 
 use crate::icons::{self, icon};
-use crate::main_window::MainWindow;
+use crate::main_window::{MainWindow, Page};
 use crate::theme;
 use crate::ui::{self, Btn};
 use chrono::Local;
@@ -12,6 +12,24 @@ use stenly_core::platform::{Permission, PermissionState};
 
 /// Three 19pt lines: cap the preview, never the metadata or disclosure control.
 const DICTATION_PREVIEW_HEIGHT: f32 = 3. * 19.;
+
+/// Saves rename a temporary file over the history file, so watch its parent
+/// even before the first dictation. Ignore reads (including our own reloads).
+fn history_watcher(path: &std::path::Path, changed: impl Fn() + Send + 'static) -> anyhow::Result<notify::RecommendedWatcher> {
+    use anyhow::Context as _;
+    use notify::{RecursiveMode, Watcher};
+
+    let dir = path.parent().context("missing history directory")?;
+    let name = path.file_name().context("missing history filename")?.to_owned();
+    std::fs::create_dir_all(dir)?;
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+        Ok(e) if e.need_rescan() || (!e.kind.is_access() && e.paths.iter().any(|p| p.file_name() == Some(&name))) => changed(),
+        Err(e) => tracing::warn!(error = %e, "dictation history watch failed"),
+        _ => {}
+    })?;
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
 
 impl MainWindow {
     pub(crate) fn refresh_mics(&mut self, cx: &mut Context<Self>) {
@@ -436,6 +454,41 @@ impl MainWindow {
     }
 
     // ------------------------------------------------------------- History
+    pub(crate) fn watch_history(cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
+        // One pending refresh covers a burst of filesystem events.
+        let (tx, rx) = async_channel::bounded(1);
+        let watcher = history_watcher(&stenly_core::dictation::history_file(), move || {
+            let _ = tx.try_send(());
+        })
+        .inspect_err(|e| tracing::warn!(error = %e, "dictation history watcher unavailable"))
+        .ok()?;
+        Some(cx.spawn(async move |this, cx| {
+            let _watcher = watcher;
+            while rx.recv().await.is_ok() {
+                let _ = this.update(cx, |w, cx| {
+                    if w.page == Page::History {
+                        w.refresh_history(cx);
+                    }
+                });
+            }
+        }))
+    }
+
+    pub(crate) fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        // Replacing the task prevents an older read from winning after a delete
+        // or another save. Leave the query and surviving disclosures alone.
+        self.history_load = Some(cx.spawn(async move |this, cx| {
+            let history = cx.background_spawn(async { stenly_core::dictation::history() }).await;
+            let _ = this.update(cx, |w, cx| {
+                let saved: std::collections::HashSet<_> = history.iter().map(|d| d.at).collect();
+                w.expanded_dictations.retain(|at| saved.contains(at));
+                w.overflowing_dictations.retain(|at| saved.contains(at));
+                w.history = history;
+                cx.notify();
+            });
+        }));
+    }
+
     pub(crate) fn history_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let q = self.history_query.read(cx).text().trim().to_lowercase();
         let items: Vec<&stenly_core::dictation::Dictation> = self.history.iter().filter(|d| q.is_empty() || d.output().to_lowercase().contains(&q) || d.app.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))).take(300).collect();
@@ -467,8 +520,7 @@ impl MainWindow {
                 let this = cx.entity().downgrade();
                 let last = i + 1 == n;
                 div()
-                    .id(("dict", i))
-                    .group("dict")
+                    .id(SharedString::from(format!("dict-{}", at.to_rfc3339())))
                     .relative()
                     .flex()
                     .items_start()
@@ -493,7 +545,7 @@ impl MainWindow {
                                             .flex_shrink_0()
                                             .text_size(px(theme::BODY))
                                             .line_height(px(19.))
-                                            .child(gpui::Text::new(format!("dict-text-{}", at.to_rfc3339()).into(), text.clone().into())),
+                                            .child(gpui::Text::new(format!("dict-text-{}", at.to_rfc3339()).into(), text.into())),
                                     )
                                     // Measure actual wrapped text, including explicit newlines.
                                     // Keep measuring while expanded and after a window resize.
@@ -564,49 +616,36 @@ impl MainWindow {
                     .child({
                         // One "…" per row (System Settings → Wi-Fi), not a cluster of buttons.
                         let can_redo = d.audio.as_ref().is_some_and(|a| a.exists());
-                        let mut entries = vec![ui::MenuEntry { symbol: Some("doc.on.doc"), ..ui::MenuEntry::item("Copy") }];
+                        let mut entries = vec![ui::MenuEntry { symbol: Some("doc.on.doc"), ..ui::MenuEntry::item("Copy Transcript") }];
                         if can_redo {
                             entries.push(ui::MenuEntry { symbol: Some("arrow.clockwise"), ..ui::MenuEntry::item("Transcribe Again") });
                         }
                         entries.push(ui::MenuEntry::separator());
                         entries.push(ui::MenuEntry { symbol: Some("trash"), ..ui::MenuEntry::item("Delete") });
-                        let (text, entry, this) = (text.clone(), d.clone(), this.clone());
-                        let picks: Vec<&'static str> = entries.iter().map(|e| match e.title.as_str() {
-                            "Copy" => "copy",
-                            "Transcribe Again" => "redo",
-                            "Delete" => "delete",
-                            _ => "",
-                        }).collect();
-                        ui::more_button(("dict-more", i), entries, move |i, _, cx| match picks[i] {
-                            "copy" => {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                                let _ = this.update(cx, |w, cx| w.flash("Copied", cx));
+                        let delete = entries.len() - 1;
+                        let entry = d.clone();
+                        ui::more_button("dict-more", entries, move |i, _, cx| match i {
+                            0 => {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.output().to_owned()));
+                                let _ = this.update(cx, |w, cx| w.flash("Transcript copied", cx));
                             }
-                            "redo" => {
+                            1 if can_redo => {
                                 let Some(dict) = crate::dictation_entity() else { return };
                                 let this = this.clone();
                                 dict.update(cx, |d, cx| {
                                     d.retranscribe(entry.clone(), cx, move |_, cx| {
-                                        let _ = this.update(cx, |w, cx| {
-                                            w.history = stenly_core::dictation::history();
-                                            cx.notify();
-                                        });
+                                        let _ = this.update(cx, MainWindow::refresh_history);
                                     })
                                 });
                             }
-                            "delete" => {
-                                let _ = stenly_core::dictation::delete(at);
-                                let _ = this.update(cx, |w, cx| {
-                                    w.history = stenly_core::dictation::history();
-                                    w.expanded_dictations.remove(&at);
-                                    w.overflowing_dictations.remove(&at);
-                                    cx.notify();
+                            i if i == delete => {
+                                let _ = this.update(cx, |w, cx| match stenly_core::dictation::delete(at) {
+                                    Ok(()) => w.refresh_history(cx),
+                                    Err(_) => w.flash_error("Couldn't delete dictation", cx),
                                 });
                             }
                             _ => {}
                         })
-                        .invisible()
-                        .group_hover("dict", |s| s.visible())
                     })
                     .when(!last, |x| x.child(div().absolute().bottom_0().left(px(12.)).right(px(12.)).h(px(1.)).bg(theme::divider())))
                     .into_any_element()
@@ -650,5 +689,29 @@ impl MainWindow {
 
     pub(crate) fn shortcut_label(s: &str) -> String {
         stenly_core::platform::Hotkey::parse(s).map(|h| h.label()).unwrap_or_else(|| "your shortcut".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn history_watch_survives_first_save_and_atomic_replacement() {
+        use std::{fs, sync::mpsc, time::Duration};
+        let dir = std::env::temp_dir().join(format!("stenly-history-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = dir.join("history.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let file = path.clone();
+        let watcher = super::history_watcher(&path, move || {
+            let _ = tx.send(fs::read_to_string(&file).unwrap_or_default());
+        }).unwrap();
+        for text in ["first", "second"] {
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, text).unwrap();
+            fs::rename(tmp, &path).unwrap();
+            // Duplicate notifications may still be queued from the first save.
+            while rx.recv_timeout(Duration::from_secs(3)).unwrap() != text {}
+        }
+        drop(watcher);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

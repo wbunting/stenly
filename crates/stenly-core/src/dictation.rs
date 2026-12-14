@@ -327,7 +327,8 @@ pub fn dir() -> PathBuf {
     crate::config::data_dir().join("dictation")
 }
 
-fn history_file() -> PathBuf {
+/// Atomically replaced on each save. Watch the parent directory, not the inode.
+pub fn history_file() -> PathBuf {
     dir().join("history.jsonl")
 }
 

@@ -411,16 +411,20 @@ pub fn rich_menu_in_view(view: Option<usize>, entries: &[MenuEntry], pos: gpui::
     }
 }
 
-/// A row's "…" button: opens a native menu of the row's actions and calls
-/// `on_pick` with the chosen index. List rows show at most one inline action;
-/// everything else goes here (System Settings → Wi-Fi).
+#[cfg(not(target_os = "macos"))]
+mod more_menu;
+#[cfg(not(target_os = "macos"))]
+pub use more_menu::more_button;
+
+/// A row's "…" button: open the native menu and call `on_pick` with the chosen index.
+#[cfg(target_os = "macos")]
 pub fn more_button(id: impl Into<ElementId>, entries: Vec<MenuEntry>, on_pick: impl Fn(usize, &mut Window, &mut App) + 'static) -> Stateful<Div> {
     let entries = std::rc::Rc::new(entries);
     let on_pick = std::rc::Rc::new(on_pick);
     icon_button(id, icons::ELLIPSIS, 22., 12., "More").on_click(move |e, window, cx| {
         cx.stop_propagation();
         // Open the NSMenu from a spawned task with nothing borrowed.
-        let pos = e.mouse_position().unwrap_or_else(|| window.mouse_position());
+        let pos = e.position();
         let view = native_view(window);
         let (entries, on_pick) = (entries.clone(), on_pick.clone());
         window
