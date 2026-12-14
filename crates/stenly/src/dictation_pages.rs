@@ -639,10 +639,20 @@ impl MainWindow {
                                 });
                             }
                             i if i == delete => {
-                                let _ = this.update(cx, |w, cx| match stenly_core::dictation::delete(at) {
-                                    Ok(()) => w.refresh_history(cx),
-                                    Err(_) => w.flash_error("Couldn't delete dictation", cx),
-                                });
+                                let this = this.clone();
+                                cx.spawn(async move |cx| {
+                                    use stenly_core::dictation::{self, DeleteOutcome};
+                                    let result = cx.background_spawn(async move { dictation::delete(at) }).await;
+                                    let _ = this.update(cx, |w, cx| match result {
+                                        Ok(outcome) => {
+                                            w.refresh_history(cx);
+                                            if outcome == DeleteOutcome::AudioCleanupFailed {
+                                                w.flash_error("Transcript deleted, but the audio couldn't be removed", cx);
+                                            }
+                                        }
+                                        Err(_) => w.flash_error("Couldn't delete dictation", cx),
+                                    });
+                                }).detach();
                             }
                             _ => {}
                         })

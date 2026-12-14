@@ -33,6 +33,8 @@ pub fn init(cx: &mut App) {
 /// Stenly has only a tray icon and no window to receive an appearance event.
 pub fn window_opened(cx: &mut App) {
     sync(cx);
+    #[cfg(target_os = "linux")]
+    linux::refresh_fallback(cx);
 }
 
 /// Re-read the system appearance + accent colour. Call at startup and from

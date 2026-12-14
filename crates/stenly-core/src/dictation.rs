@@ -344,6 +344,10 @@ pub fn last() -> Option<Dictation> {
     history().into_iter().next()
 }
 
+mod history_store;
+use history_store::History;
+pub use history_store::DeleteOutcome;
+
 /// Append one dictation and trim history (and its audio) to `limit`.
 pub fn record(d: &Dictation, limit: usize) -> Result<()> {
     if limit == 0 {
@@ -352,61 +356,25 @@ pub fn record(d: &Dictation, limit: usize) -> Result<()> {
         }
         return Ok(());
     }
-    std::fs::create_dir_all(dir())?;
-    let mut all = history();
-    all.reverse(); // oldest first
-    all.push(d.clone());
-    let drop = all.len().saturating_sub(limit);
-    for old in all.drain(..drop) {
-        if let Some(a) = old.audio {
-            let _ = std::fs::remove_file(a);
-        }
-    }
-    write_all(&all)
+    History::lock(history_file())?.append(d, limit)
 }
 
-pub fn delete(at: DateTime<Local>) -> Result<()> {
-    let mut all = history();
-    all.reverse();
-    if let Some(i) = all.iter().position(|d| d.at == at) {
-        if let Some(a) = &all[i].audio {
-            let _ = std::fs::remove_file(a);
-        }
-        all.remove(i);
-    }
-    write_all(&all)
+pub fn delete(at: DateTime<Local>) -> Result<DeleteOutcome> {
+    History::lock(history_file())?.delete(at)
 }
 
 /// Replace one entry (matched by timestamp), e.g. after re-transcribing.
 pub fn update(entry: &Dictation) -> Result<()> {
-    let mut all = history();
-    all.reverse();
-    if let Some(e) = all.iter_mut().find(|d| d.at == entry.at) {
+    let mut history = History::lock(history_file())?;
+    if let Some(e) = history.entries.iter_mut().find(|d| d.at == entry.at) {
         *e = entry.clone();
+        history.commit()?;
     }
-    write_all(&all)
+    Ok(())
 }
 
 pub fn clear() -> Result<()> {
-    for d in history() {
-        if let Some(a) = d.audio {
-            let _ = std::fs::remove_file(a);
-        }
-    }
-    let _ = std::fs::remove_file(history_file());
-    Ok(())
-}
-
-fn write_all(oldest_first: &[Dictation]) -> Result<()> {
-    let tmp = history_file().with_extension("tmp");
-    let mut s = String::new();
-    for d in oldest_first {
-        s.push_str(&serde_json::to_string(d)?);
-        s.push('\n');
-    }
-    std::fs::write(&tmp, s)?;
-    std::fs::rename(tmp, history_file())?;
-    Ok(())
+    History::lock(history_file())?.trim(0)
 }
 
 /// Where a new dictation's audio goes.
@@ -562,8 +530,8 @@ pub fn import_voiceink(apply_history: bool, history_limit: usize) -> Result<Voic
     );
     out.dictations = rows.len();
     if apply_history && history_limit > 0 {
-        let mut all = history();
-        all.reverse(); // oldest first
+        let mut history = History::lock(history_file())?;
+        let all = &mut history.entries;
         let have: std::collections::HashSet<i64> = all.iter().map(|d| d.at.timestamp()).collect();
         for r in rows {
             let [ts, dur, text, enh] = r.as_slice() else { continue };
@@ -578,16 +546,9 @@ pub fn import_voiceink(apply_history: bool, history_limit: usize) -> Result<Voic
             all.push(Dictation { at, duration: dur.parse().unwrap_or(0.0), text: text.clone(), enhanced, app: Some("VoiceInk".into()), audio: None });
         }
         all.sort_by_key(|d| d.at);
-        let drop = all.len().saturating_sub(history_limit);
-        all.drain(..drop);
-        std::fs::create_dir_all(dir_path())?;
-        write_all(&all)?;
+        history.trim(history_limit)?;
     }
     Ok(out)
-}
-
-fn dir_path() -> PathBuf {
-    dir()
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {

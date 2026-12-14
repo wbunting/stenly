@@ -61,7 +61,18 @@ pub fn open<V: 'static + Render>(
     opts: impl Fn(WindowKind) -> WindowOptions,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<WindowHandle<V>> {
-    let mut build = Some(build);
+    let mut build = Some(|window: &mut Window, cx: &mut App| {
+        // The HUD has its own dark palette. Prompts and the recording pill
+        // can be the first themed window after a tray-only appearance change.
+        if name != "dictation" {
+            crate::theme::window_opened(cx);
+            window.observe_window_appearance(|_, cx| {
+                crate::theme::sync(cx);
+                cx.refresh_windows();
+            }).detach();
+        }
+        build(window, cx)
+    });
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     // Dev: STENLY_OVERLAY_WINDOWS=1 forces the pop-up-window fallback.
     if cx.compositor_name() == "Wayland" && std::env::var_os("STENLY_OVERLAY_WINDOWS").is_none() {

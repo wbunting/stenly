@@ -28,8 +28,19 @@ pub fn more_button(
 
 impl RenderOnce for MoreButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let open = window.use_keyed_state(self.id.clone(), cx, |_, _| None);
-        let state = open.read(cx);
+        let open = window.use_keyed_state(self.id.clone(), cx, |_, _| {
+            None::<(gpui::Point<gpui::Pixels>, gpui::FocusHandle)>
+        });
+        // Focus can move directly to another overlay (e.g. Ctrl-F) without
+        // an outside click. Check the previous frame's subtree on redraw;
+        // the root itself may not have been painted yet on the opening frame.
+        if let Some((_, focus)) = open.read(cx)
+            && !focus.is_focused(window)
+            && !focus.contains_focused(window, cx)
+        {
+            open.write(cx, None);
+        }
+        let state = open.read(cx).clone();
         let trigger = icon_button(self.id, icons::ELLIPSIS, 22., 12., "More")
             .focusable()
             .tab_stop(true)
@@ -44,7 +55,7 @@ impl RenderOnce for MoreButton {
                     open.write(cx, Some((event.position(), focus)));
                 }
             });
-        let Some((position, focus)) = state.clone() else {
+        let Some((position, focus)) = state else {
             return trigger;
         };
 
@@ -164,6 +175,25 @@ mod tests {
                 },
             ))
         }
+    }
+
+    #[gpui::test]
+    fn focus_transfer_dismisses_without_picking(cx: &mut TestAppContext) {
+        let (row, cx) = cx.add_window_view(|_, _| Row::default());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("more-menu").is_some());
+        let _other = cx.update(|window, cx| {
+            let other = cx.focus_handle();
+            window.focus(&other, cx);
+            other
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("more-menu").is_none());
+        row.read_with(cx, |row, _| assert!(row.0.is_empty()));
     }
 
     #[gpui::test]
