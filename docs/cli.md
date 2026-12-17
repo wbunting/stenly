@@ -78,6 +78,14 @@ stenly-mcp serve
 stenly-mcp install --http
 ```
 
+For a client that reaches the loopback port on behalf of others, such as a self-hosted agent gateway on the same machine, run it read-only and require a bearer token:
+
+```sh
+STENLY_MCP_TOKEN=<32+ random characters> stenly-mcp serve --port 4792 --read-only
+```
+
+`--read-only` hides `run_recipe` and `share_meeting` regardless of `[mcp] write_tools`. With `STENLY_MCP_TOKEN` set, every request except `/health` must send `Authorization: Bearer <token>`. The server still binds to `127.0.0.1` only.
+
 Only configure cloud models or destinations when you intend for selected meeting content to leave your machine. A local MCP transport does not prevent the connected client from sending tool results to its model provider.
 
 ## Sharing

@@ -5,6 +5,23 @@
 use crate::store::{self, Store, meeting_brief, meeting_detail, transcript_page};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide strict read-only mode (`stenly-mcp serve --read-only`). Hides and
+/// refuses every tool that can write or act (`run_recipe`, `share_meeting`),
+/// regardless of `[mcp] write_tools` in the config.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_read_only(on: bool) {
+    READ_ONLY.store(on, Ordering::Relaxed);
+}
+
+fn read_only() -> bool {
+    READ_ONLY.load(Ordering::Relaxed)
+}
+
+/// Tools that may write or act; never offered in read-only mode.
+const ACTION_TOOLS: &[&str] = &["run_recipe", "share_meeting"];
 
 pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const URI_PREFIX: &str = "stenly://meetings/";
@@ -16,6 +33,8 @@ Meeting ids are session directory names; \"latest\" means the most recent call, 
 \"Them\" can be several people: the transcript does not separate remote speakers. \
 list_recipes / run_recipe run the user's saved prompts (follow-up email, action items by owner, coach me, …) on one meeting \
 with their own summary model.";
+const INSTRUCTIONS_READ_ONLY_NOTE: &str = " This server is read-only: run_recipe and share_meeting are not available, \
+so apply a recipe yourself from list_recipes, get_meeting and get_transcript.";
 
 pub struct Server;
 
@@ -62,7 +81,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": { "tools": {}, "resources": {} },
                     "serverInfo": { "name": "stenly", "title": "Stenly meetings", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": INSTRUCTIONS,
+                    "instructions": if read_only() { format!("{INSTRUCTIONS}{INSTRUCTIONS_READ_ONLY_NOTE}") } else { INSTRUCTIONS.to_string() },
                 }))
             }
             "ping" => Ok(json!({})),
@@ -104,6 +123,10 @@ enum RpcError {
 }
 
 fn tool_defs() -> Vec<Value> {
+    tool_defs_for(read_only())
+}
+
+fn tool_defs_for(read_only: bool) -> Vec<Value> {
     let ro = json!({ "readOnlyHint": true, "openWorldHint": false });
     let id_prop = json!({ "type": "string", "description": "Meeting id from list_meetings/search_meetings, \"latest\", or a unique title fragment." });
     let date = |what: &str| json!({ "type": "string", "description": format!("{what} (YYYY-MM-DD or RFC 3339, local time).") });
@@ -187,6 +210,10 @@ fn tool_defs() -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "openWorldHint": true },
         }),
     ];
+    if read_only {
+        tools.retain(|t| !ACTION_TOOLS.iter().any(|n| t["name"] == *n));
+        return tools;
+    }
     if write_tools_enabled() {
         tools.push(json!({
             "name": "share_meeting",
@@ -203,7 +230,7 @@ fn tool_defs() -> Vec<Value> {
 }
 
 fn write_tools_enabled() -> bool {
-    stenly_core::config::Config::load_or_init().map(|c| c.mcp.write_tools).unwrap_or(false)
+    !read_only() && stenly_core::config::Config::load_or_init().map(|c| c.mcp.write_tools).unwrap_or(false)
 }
 
 fn str_arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
@@ -227,6 +254,7 @@ fn pretty(v: &Value) -> String {
 }
 
 pub fn call_tool(name: &str, args: &Value) -> Result<String> {
+    anyhow::ensure!(!(read_only() && ACTION_TOOLS.contains(&name)), "{name} is disabled: this Stenly MCP server is read-only");
     let store = Store::from_config()?;
     match name {
         "list_meetings" => {
@@ -416,5 +444,14 @@ mod tests {
         let run = defs.iter().find(|t| t["name"] == "run_recipe").unwrap();
         assert_eq!(run["inputSchema"]["required"], json!(["recipe", "id"]));
         assert_eq!(run["annotations"]["readOnlyHint"], json!(false));
+    }
+
+    #[test]
+    fn read_only_hides_action_tools() {
+        let defs = tool_defs_for(true);
+        let names: Vec<&str> = defs.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"get_transcript") && names.contains(&"search_meetings"));
+        assert!(!names.contains(&"run_recipe") && !names.contains(&"share_meeting"));
+        assert!(defs.iter().all(|t| t["annotations"]["readOnlyHint"] == json!(true)));
     }
 }
