@@ -1,7 +1,8 @@
 //! `stenly-mcp`: MCP server for Stenly meetings.
 //!
 //!   stenly-mcp                      stdio server (what harnesses spawn)
-//!   stenly-mcp serve [--port N]     streamable HTTP on 127.0.0.1:N/mcp
+//!   stenly-mcp serve [--port N] [--read-only]
+//!                                   streamable HTTP on 127.0.0.1:N/mcp (bearer auth if STENLY_MCP_TOKEN is set)
 //!   stenly-mcp install [clients…]   register with Claude Code / Codex / pi / Cursor / Claude Desktop + install skill
 //!   stenly-mcp uninstall
 //!   stenly-mcp call <tool> [json]   run one tool locally (debugging)
@@ -14,7 +15,10 @@ const USAGE: &str = "stenly-mcp — MCP server for Stenly meeting transcripts
 
 USAGE:
   stenly-mcp [stdio]                 serve MCP on stdin/stdout (default)
-  stenly-mcp serve [--port 4791]     serve streamable HTTP at http://127.0.0.1:<port>/mcp
+  stenly-mcp serve [--port 4791] [--read-only]
+                                     serve streamable HTTP at http://127.0.0.1:<port>/mcp;
+                                     --read-only hides run_recipe/share_meeting, and STENLY_MCP_TOKEN
+                                     (32+ chars) requires Authorization: Bearer <token>
   stenly-mcp install [CLIENT…] [--http [URL]] [--no-skill]
                                      register with AI harnesses + install the agent skill.
                                      CLIENT: claude codex pi cursor claude-desktop (default: all detected)
@@ -38,8 +42,15 @@ fn main() -> Result<()> {
         "serve" | "http" => {
             let port = flag_value(rest, "--port").map(|p| p.parse::<u16>()).transpose()?.unwrap_or(stenly_mcp::DEFAULT_PORT);
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            eprintln!("stenly MCP on http://{addr}/mcp");
-            stenly_mcp::serve_http(addr)
+            let read_only = rest.iter().any(|a| a == "--read-only");
+            stenly_mcp::mcp::set_read_only(read_only);
+            let token = std::env::var("STENLY_MCP_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            if token.as_ref().is_some_and(|t| t.len() < 32) {
+                bail!("STENLY_MCP_TOKEN must be at least 32 characters");
+            }
+            let notes = [token.is_some().then_some(" (bearer auth)"), read_only.then_some(" (read-only)")];
+            eprintln!("stenly MCP on http://{addr}/mcp{}", notes.into_iter().flatten().collect::<String>());
+            stenly_mcp::serve_http_with(addr, token)
         }
         "install" => cmd_install(rest),
         "uninstall" => cmd_uninstall(rest),

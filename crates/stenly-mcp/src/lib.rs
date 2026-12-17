@@ -15,4 +15,4 @@ pub mod mcp;
 pub mod store;
 pub mod transport;
 
-pub use transport::{DEFAULT_PORT, serve_http, serve_stdio, spawn_http};
+pub use transport::{DEFAULT_PORT, serve_http, serve_http_with, serve_stdio, spawn_http};

@@ -33,11 +33,18 @@ pub fn serve_stdio() -> Result<()> {
 
 /// Streamable HTTP on `addr` (POST /mcp → JSON). Blocks forever.
 pub fn serve_http(addr: SocketAddr) -> Result<()> {
+    serve_http_with(addr, None)
+}
+
+/// Like [`serve_http`], but when `token` is set every request except `/health`
+/// must send `Authorization: Bearer <token>` (for clients such as a self-hosted
+/// Kody that reach the loopback port on behalf of other users of the host).
+pub fn serve_http_with(addr: SocketAddr, token: Option<String>) -> Result<()> {
     let http = tiny_http::Server::http(addr).map_err(|e| anyhow::anyhow!("binding {addr}: {e}"))?;
-    tracing::info!(url = %format!("http://{addr}/mcp"), "stenly MCP listening");
+    tracing::info!(url = %format!("http://{addr}/mcp"), auth = token.is_some(), "stenly MCP listening");
     let server = Server;
     for req in http.incoming_requests() {
-        if let Err(e) = handle_http(&server, req) {
+        if let Err(e) = handle_http(&server, token.as_deref(), req) {
             tracing::warn!(error = %format!("{e:#}"), "mcp http request failed");
         }
     }
@@ -91,11 +98,30 @@ fn respond(req: tiny_http::Request, status: u16, body: Option<&Value>) -> Result
     Ok(())
 }
 
-fn handle_http(server: &Server, mut req: tiny_http::Request) -> Result<()> {
+/// Constant-time check of an `Authorization: Bearer …` header against `token`.
+fn bearer_ok(header: Option<&str>, token: &str) -> bool {
+    let Some(given) = header.and_then(|h| h.split_once(' ')).filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim()) else {
+        return false;
+    };
+    let (a, b) = (given.as_bytes(), token.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn handle_http(server: &Server, token: Option<&str>, mut req: tiny_http::Request) -> Result<()> {
     if !origin_ok(header(&req, "Origin")) || !host_ok(header(&req, "Host")) {
         return respond(req, 403, Some(&json!({ "error": "forbidden origin" })));
     }
     let path = req.url().split('?').next().unwrap_or("/").to_string();
+    if let Some(token) = token
+        && path != "/health"
+        && !bearer_ok(header(&req, "Authorization"), token)
+    {
+        let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32001, "message": "unauthorized" } });
+        let ct = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+        let www = tiny_http::Header::from_bytes("WWW-Authenticate", "Bearer").unwrap();
+        req.respond(tiny_http::Response::from_data(serde_json::to_vec(&err)?).with_status_code(401).with_header(ct).with_header(www))?;
+        return Ok(());
+    }
     match (req.method(), path.as_str()) {
         (tiny_http::Method::Post, "/mcp" | "/") => {
             let mut body = String::new();
@@ -122,7 +148,18 @@ fn handle_http(server: &Server, mut req: tiny_http::Request) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_ok, origin_ok};
+    use super::{bearer_ok, host_ok, origin_ok};
+
+    #[test]
+    fn bearer() {
+        let t = "0123456789abcdef0123456789abcdef";
+        assert!(bearer_ok(Some("Bearer 0123456789abcdef0123456789abcdef"), t));
+        assert!(bearer_ok(Some("bearer 0123456789abcdef0123456789abcdef"), t));
+        assert!(!bearer_ok(None, t));
+        assert!(!bearer_ok(Some("Bearer 0123456789abcdef0123456789abcdeX"), t));
+        assert!(!bearer_ok(Some("Bearer 0123"), t));
+        assert!(!bearer_ok(Some("Basic 0123456789abcdef0123456789abcdef"), t));
+    }
 
     #[test]
     fn origins() {
